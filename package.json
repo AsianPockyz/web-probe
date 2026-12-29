@@ -2,10 +2,14 @@
   "name": "website-prober",
   "private": true,
   "type": "module",
+  "engines": {
+    "node": ">=22.0.0"
+  },
   "scripts": {
     "probe": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test src/probe.test.ts src/diff.test.ts"
+    "validate:targets": "tsx src/index.ts validate-targets targets/_template.json targets/comix.example.json",
+    "test": "node --import tsx --test src/probe.test.ts src/diff.test.ts src/contract.test.ts"
   },
   "dependencies": {
     "zod": "^3.23.8"

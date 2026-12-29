@@ -1,6 +1,14 @@
 import { z } from "zod";
 
-export const RUNNER_HINTS_SCHEMA_VERSION = "1.1.0";
+export const RUNNER_HINTS_SCHEMA_VERSION = "1.1.0" as const;
+
+export const SUPPORTED_RUNNER_HINTS_SCHEMA_VERSIONS = [
+  "1.0.0",
+  "1.1.0",
+] as const;
+
+export type SupportedRunnerHintsSchemaVersion =
+  (typeof SUPPORTED_RUNNER_HINTS_SCHEMA_VERSIONS)[number];
 
 export const ProfileSchema = z.object({
   name: z.string().min(1),
@@ -109,17 +117,19 @@ export interface ProbeObservation {
   error?: string;
 }
 
-export interface RunnerHints {
-  schemaVersion: string;
-  targetId: string;
-  generatedAt: string;
-  needsWebviewOrSession: boolean;
-  requiresBrowserHeaders: boolean;
-  rateLimited: boolean;
-  suggestedMinDelayMs: number;
-  requiresSessionWarmup?: boolean;
-  observedCookieNames?: string[];
-  observedCookieDomains?: string[];
-  redirectedRoutes?: string[];
-  notes: string[];
-}
+export const RunnerHintsSchema = z.object({
+  schemaVersion: z.enum(SUPPORTED_RUNNER_HINTS_SCHEMA_VERSIONS),
+  targetId: z.string().min(1),
+  generatedAt: z.string().datetime({ offset: true }),
+  needsWebviewOrSession: z.boolean(),
+  requiresBrowserHeaders: z.boolean(),
+  rateLimited: z.boolean(),
+  suggestedMinDelayMs: z.number().int().min(0),
+  requiresSessionWarmup: z.boolean().optional(),
+  observedCookieNames: z.array(z.string().min(1)).optional(),
+  observedCookieDomains: z.array(z.string().min(1)).optional(),
+  redirectedRoutes: z.array(z.string().min(1)).optional(),
+  notes: z.array(z.string()),
+});
+
+export type RunnerHints = z.infer<typeof RunnerHintsSchema>;

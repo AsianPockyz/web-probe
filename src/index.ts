@@ -2,6 +2,12 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { deriveRunnerHints } from "./classify.js";
+import {
+  validateRunnerHintsFile,
+  validateTargetConfigFile,
+  type RunnerHintsValidationResult,
+  type TargetConfigValidationResult,
+} from "./contract.js";
 import { diffRuns, formatDiffReport, type RunDiffReport } from "./diff.js";
 import { runProbe } from "./probe.js";
 import {
@@ -76,11 +82,27 @@ export async function runDiffCli(
   return { report, output };
 }
 
+export async function runValidateHintsCli(
+  hintsPath: string,
+): Promise<RunnerHintsValidationResult> {
+  return validateRunnerHintsFile(hintsPath);
+}
+
+export async function runValidateTargetsCli(
+  targetPaths: string[],
+): Promise<TargetConfigValidationResult[]> {
+  return Promise.all(
+    targetPaths.map((targetPath) => validateTargetConfigFile(targetPath)),
+  );
+}
+
 function printUsage(): void {
   console.error(
     "Usage:\n" +
       "  npm run probe -- <path-to-target-config.json>\n" +
-      "  npm run probe -- diff <runDirA> <runDirB> [--json]",
+      "  npm run probe -- diff <runDirA> <runDirB> [--json]\n" +
+      "  npm run probe -- validate-hints <path-to-runner_hints.json>\n" +
+      "  npm run probe -- validate-targets <path-to-target.json> [...]",
   );
 }
 
@@ -89,6 +111,62 @@ async function main(): Promise<void> {
   if (args.length === 0) {
     printUsage();
     process.exitCode = 1;
+    return;
+  }
+
+  if (args[0] === "validate-hints") {
+    if (args.length !== 2) {
+      printUsage();
+      process.exitCode = 1;
+      return;
+    }
+
+    const result = await runValidateHintsCli(args[1]);
+    if (!result.valid) {
+      console.error(`Invalid runner_hints.json (${args[1]}):`);
+      for (const err of result.errors) {
+        console.error(`  - ${err}`);
+      }
+      process.exitCode = 1;
+      return;
+    }
+
+    console.log(
+      `Valid runner_hints.json: targetId="${result.hints.targetId}", schemaVersion="${result.schemaVersion}"`,
+    );
+    for (const warning of result.warnings) {
+      console.warn(`Warning: ${warning}`);
+    }
+    return;
+  }
+
+  if (args[0] === "validate-targets") {
+    const targetPaths = args.slice(1);
+    if (targetPaths.length === 0) {
+      printUsage();
+      process.exitCode = 1;
+      return;
+    }
+
+    const results = await runValidateTargetsCli(targetPaths);
+    let hasFailure = false;
+    for (const result of results) {
+      if (result.valid) {
+        const routeCount = Object.keys(result.config.routes).length;
+        console.log(
+          `Valid target config: ${result.filePath} (id="${result.config.id}", routes=${routeCount}, profiles=${result.config.profiles.length})`,
+        );
+      } else {
+        hasFailure = true;
+        console.error(`Invalid target config (${result.filePath}):`);
+        for (const err of result.errors) {
+          console.error(`  - ${err}`);
+        }
+      }
+    }
+    if (hasFailure) {
+      process.exitCode = 1;
+    }
     return;
   }
 
