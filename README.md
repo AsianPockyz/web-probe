@@ -1,6 +1,6 @@
 # web-probe (`website-prober`)
 
-Standalone HTTP & edge-behavior prober for fingerprinting anti-scraping, Cloudflare/WAF gating, session/cookie behavior, and rate limits to inform downstream Suwatte source runners.
+Standalone HTTP & edge-behavior prober for fingerprinting anti-scraping, Cloudflare/WAF gating, session/cookie behavior, and rate limits to inform downstream source runners.
 
 ## Requirements
 
