@@ -1,7 +1,18 @@
 {
   "id": "comix-example",
   "baseUrl": "https://example-comix.invalid",
+  "hosts": {
+    "html": "https://example-comix.invalid",
+    "api": "https://api.example-comix.invalid",
+    "cdn": "https://cdn.example-comix.invalid"
+  },
+  "hostOverrides": {
+    "apiSample": "api",
+    "assetSample": "cdn"
+  },
   "networkLabel": "residential-home",
+  "cookieJarMode": "stateless",
+  "warmLandingFirst": false,
   "caps": {
     "maxRequests": 16,
     "timeoutMs": 12000,

@@ -1,7 +1,18 @@
 {
   "id": "example-target",
   "baseUrl": "https://example-target.invalid",
+  "hosts": {
+    "html": "https://example-target.invalid",
+    "api": "https://api.example-target.invalid",
+    "cdn": "https://cdn.example-target.invalid"
+  },
+  "hostOverrides": {
+    "apiSample": "api",
+    "assetSample": "cdn"
+  },
   "networkLabel": "residential-home",
+  "cookieJarMode": "stateless",
+  "warmLandingFirst": false,
   "caps": {
     "maxRequests": 16,
     "timeoutMs": 12000,

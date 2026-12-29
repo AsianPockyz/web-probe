@@ -5,7 +5,7 @@
   "scripts": {
     "probe": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
-    "test": "node --import tsx --test src/probe.test.ts"
+    "test": "node --import tsx --test src/probe.test.ts src/diff.test.ts"
   },
   "dependencies": {
     "zod": "^3.23.8"

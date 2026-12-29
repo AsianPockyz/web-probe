@@ -124,6 +124,9 @@ export function deriveRunnerHints(
 
   let requiresBrowserHeaders = false;
   const headerUnlockedRoutes: string[] = [];
+  let requiresSessionWarmup = false;
+  const warmupUnlockedRoutes: string[] = [];
+  const hashDivergentRoutes: string[] = [];
 
   for (const [route, routeObs] of matrixByRoute.entries()) {
     const baselineBlocked = routeObs.some(
@@ -140,7 +143,60 @@ export function deriveRunnerHints(
       requiresBrowserHeaders = true;
       headerUnlockedRoutes.push(route);
     }
+
+    // Detect cold-vs-warm session unlock on the same route/profile.
+    const coldBlocked = routeObs.some(
+      (o) =>
+        o.sessionStage === "cold" &&
+        (o.classification === "forbidden_or_waf" ||
+          o.classification === "challenge"),
+    );
+    const warmOpen = routeObs.some(
+      (o) => o.sessionStage === "warm" && o.classification === "open",
+    );
+    if (coldBlocked && warmOpen) {
+      requiresSessionWarmup = true;
+      warmupUnlockedRoutes.push(route);
+    }
+
+    // Detect body hash divergence across open responses on the same route.
+    const openHashes = new Set(
+      routeObs
+        .filter((o) => o.classification === "open" && o.bodySha256)
+        .map((o) => o.bodySha256 as string),
+    );
+    if (openHashes.size > 1) {
+      hashDivergentRoutes.push(route);
+    }
   }
+
+  // Collect Set-Cookie metadata (names and domains ONLY, never values).
+  const cookieNameSet = new Set<string>();
+  const cookieDomainSet = new Set<string>();
+  for (const obs of observations) {
+    for (const cookie of obs.cookies ?? []) {
+      if (cookie.name) {
+        cookieNameSet.add(cookie.name);
+      }
+      if (cookie.domain) {
+        cookieDomainSet.add(cookie.domain);
+      }
+    }
+  }
+  const observedCookieNames = [...cookieNameSet].sort();
+  const observedCookieDomains = [...cookieDomainSet].sort();
+
+  // Collect redirect targets.
+  const redirectEntries = new Map<string, Set<string>>();
+  for (const obs of observations) {
+    const loc = obs.location ?? getHeaderCaseInsensitive(obs.headers, "location");
+    if (loc && obs.status !== null && obs.status >= 300 && obs.status < 400) {
+      const targets = redirectEntries.get(obs.route) ?? new Set<string>();
+      targets.add(loc);
+      redirectEntries.set(obs.route, targets);
+    }
+  }
+  const redirectedRoutes = [...redirectEntries.keys()].sort();
 
   // Determine suggested minimum delay between requests.
   let maxRetryAfterMs = 0;
@@ -197,6 +253,12 @@ export function deriveRunnerHints(
     );
   }
 
+  if (requiresSessionWarmup) {
+    notes.push(
+      `Landing-page session warmup unblocked route(s) that failed cold: ${warmupUnlockedRoutes.join(", ")}.`,
+    );
+  }
+
   if (requiresBrowserHeaders) {
     notes.push(
       `Browser headers unblocked route(s) that failed under baseline: ${headerUnlockedRoutes.join(", ")}.`,
@@ -218,16 +280,64 @@ export function deriveRunnerHints(
     );
   }
 
-  const sawCloudflare = observations.some(
-    (o) =>
-      Boolean(getHeaderCaseInsensitive(o.headers, "cf-ray")) ||
-      Boolean(getHeaderCaseInsensitive(o.headers, "cf-mitigated")) ||
-      getHeaderCaseInsensitive(o.headers, "server")
-        ?.toLowerCase()
-        .includes("cloudflare"),
-  );
+  if (observedCookieNames.length > 0) {
+    const domainPart =
+      observedCookieDomains.length > 0
+        ? `, domains=[${observedCookieDomains.join(", ")}]`
+        : "";
+    notes.push(
+      `Set-Cookie metadata observed: names=[${observedCookieNames.join(", ")}]${domainPart}.`,
+    );
+  }
+
+  if (redirectedRoutes.length > 0) {
+    const summary = redirectedRoutes
+      .map((r) => `${r} -> ${[...(redirectEntries.get(r) ?? [])].join(" | ")}`)
+      .join("; ");
+    notes.push(`Redirect(s) observed: ${summary}.`);
+  }
+
+  if (hashDivergentRoutes.length > 0) {
+    notes.push(
+      `Response bodySha256 varied across open observations on route(s): ${hashDivergentRoutes.join(", ")}.`,
+    );
+  }
+
+  const cfRayCount = observations.filter((o) =>
+    Boolean(getHeaderCaseInsensitive(o.headers, "cf-ray")),
+  ).length;
+  const cfCacheStatuses = [
+    ...new Set(
+      observations
+        .map((o) => getHeaderCaseInsensitive(o.headers, "cf-cache-status"))
+        .filter((v): v is string => Boolean(v)),
+    ),
+  ].sort();
+
+  const sawCloudflare =
+    cfRayCount > 0 ||
+    cfCacheStatuses.length > 0 ||
+    observations.some(
+      (o) =>
+        Boolean(getHeaderCaseInsensitive(o.headers, "cf-mitigated")) ||
+        getHeaderCaseInsensitive(o.headers, "server")
+          ?.toLowerCase()
+          .includes("cloudflare"),
+    );
+
   if (sawCloudflare) {
-    notes.push("Cloudflare edge headers detected.");
+    const details: string[] = [];
+    if (cfRayCount > 0) {
+      details.push(`cf-ray on ${cfRayCount} request(s)`);
+    }
+    if (cfCacheStatuses.length > 0) {
+      details.push(`cf-cache-status=${cfCacheStatuses.join(",")}`);
+    }
+    notes.push(
+      details.length > 0
+        ? `Cloudflare edge headers detected (${details.join("; ")}).`
+        : "Cloudflare edge headers detected.",
+    );
   }
 
   if (counts.server_error > 0) {
@@ -246,7 +356,7 @@ export function deriveRunnerHints(
     notes.push("All probed routes responded open under tested profiles.");
   }
 
-  return {
+  const hints: RunnerHints = {
     schemaVersion: RUNNER_HINTS_SCHEMA_VERSION,
     targetId,
     generatedAt: new Date().toISOString(),
@@ -256,4 +366,19 @@ export function deriveRunnerHints(
     suggestedMinDelayMs,
     notes,
   };
+
+  if (requiresSessionWarmup) {
+    hints.requiresSessionWarmup = true;
+  }
+  if (observedCookieNames.length > 0) {
+    hints.observedCookieNames = observedCookieNames;
+  }
+  if (observedCookieDomains.length > 0) {
+    hints.observedCookieDomains = observedCookieDomains;
+  }
+  if (redirectedRoutes.length > 0) {
+    hints.redirectedRoutes = redirectedRoutes;
+  }
+
+  return hints;
 }

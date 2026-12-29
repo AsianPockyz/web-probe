@@ -2,6 +2,7 @@ import { mkdir, readFile, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { deriveRunnerHints } from "./classify.js";
+import { diffRuns, formatDiffReport, type RunDiffReport } from "./diff.js";
 import { runProbe } from "./probe.js";
 import {
   TargetConfigSchema,
@@ -58,14 +59,64 @@ export async function runCli(
   };
 }
 
+export interface DiffCliResult {
+  report: RunDiffReport;
+  output: string;
+}
+
+export async function runDiffCli(
+  runDirA: string,
+  runDirB: string,
+  options: { json?: boolean } = {},
+): Promise<DiffCliResult> {
+  const report = await diffRuns(runDirA, runDirB);
+  const output = options.json
+    ? JSON.stringify(report, null, 2)
+    : formatDiffReport(report);
+  return { report, output };
+}
+
+function printUsage(): void {
+  console.error(
+    "Usage:\n" +
+      "  npm run probe -- <path-to-target-config.json>\n" +
+      "  npm run probe -- diff <runDirA> <runDirB> [--json]",
+  );
+}
+
 async function main(): Promise<void> {
-  const configPath = process.argv[2];
-  if (!configPath) {
-    console.error("Usage: npm run probe -- <path-to-target-config.json>");
+  const args = process.argv.slice(2);
+  if (args.length === 0) {
+    printUsage();
     process.exitCode = 1;
     return;
   }
 
+  if (args[0] === "diff") {
+    const rest = args.slice(1);
+    const jsonFlag = rest.includes("--json");
+    const positional = rest.filter((a) => a !== "--json");
+
+    if (positional.length !== 2) {
+      printUsage();
+      process.exitCode = 1;
+      return;
+    }
+
+    try {
+      const { output } = await runDiffCli(positional[0], positional[1], {
+        json: jsonFlag,
+      });
+      console.log(output);
+    } catch (err: unknown) {
+      const message = err instanceof Error ? err.message : String(err);
+      console.error(`Diff failed: ${message}`);
+      process.exitCode = 1;
+    }
+    return;
+  }
+
+  const configPath = args[0];
   try {
     const result = await runCli(configPath);
     console.log(`Probe complete for target "${result.hints.targetId}"`);

@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
 import { mkdtemp, readFile, rm, rmdir, writeFile } from "node:fs/promises";
 import http from "node:http";
 import type { AddressInfo } from "node:net";
@@ -7,7 +8,7 @@ import path from "node:path";
 import { after, before, describe, it } from "node:test";
 import { classifyResponse, deriveRunnerHints } from "./classify.js";
 import { runCli } from "./index.js";
-import { runProbe } from "./probe.js";
+import { parseSetCookieMetadata, runProbe } from "./probe.js";
 import {
   RUNNER_HINTS_SCHEMA_VERSION,
   TargetConfigSchema,
@@ -18,7 +19,9 @@ import {
 
 describe("website-prober local mock smoke tests", () => {
   let server: http.Server;
+  let apiServer: http.Server;
   let baseUrl: string;
+  let apiBaseUrl: string;
   let rateLimitHits = 0;
 
   before(async () => {
@@ -35,6 +38,47 @@ describe("website-prober local mock smoke tests", () => {
           "CF-Ray": "8a1b2c3d4e5f-MOCK",
         });
         res.end(body);
+        return;
+      }
+
+      if (url.pathname === "/cookies") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          Server: "mock-edge/1.0",
+          "Set-Cookie": [
+            "session_id=SUPER_SECRET_TOKEN_12345; Domain=.example.invalid; Path=/; HttpOnly; Secure; SameSite=Lax",
+            "__cf_bm=SECRET_CF_VAL_999; Path=/; HttpOnly; SameSite=None",
+          ],
+        });
+        res.end("<html><body>cookie page</body></html>");
+        return;
+      }
+
+      if (url.pathname === "/landing") {
+        res.writeHead(200, {
+          "Content-Type": "text/html; charset=utf-8",
+          Server: "mock-edge/1.0",
+          "Set-Cookie": "sid=WARM_SECRET_VALUE_XYZ; Path=/; HttpOnly",
+        });
+        res.end("<html><body>landing page</body></html>");
+        return;
+      }
+
+      if (url.pathname === "/session-gated") {
+        const cookieHeader = req.headers["cookie"] ?? "";
+        if (cookieHeader.includes("sid=WARM_SECRET_VALUE_XYZ")) {
+          res.writeHead(200, {
+            "Content-Type": "application/json",
+            Server: "mock-edge/1.0",
+          });
+          res.end(JSON.stringify({ unlocked: true }));
+          return;
+        }
+        res.writeHead(403, {
+          "Content-Type": "text/plain",
+          Server: "mock-waf",
+        });
+        res.end("Forbidden: session cookie required");
         return;
       }
 
@@ -132,17 +176,49 @@ describe("website-prober local mock smoke tests", () => {
       res.end("Not Found");
     });
 
+    apiServer = http.createServer((req, res) => {
+      const url = new URL(req.url ?? "/", "http://127.0.0.1");
+      if (url.pathname === "/v1/feed") {
+        res.writeHead(200, {
+          "Content-Type": "application/json",
+          Server: "mock-api/2.0",
+          "CF-Cache-Status": "DYNAMIC",
+        });
+        res.end(JSON.stringify({ items: [1, 2, 3] }));
+        return;
+      }
+      if (url.pathname === "/cdn/cover.webp") {
+        res.writeHead(200, {
+          "Content-Type": "image/webp",
+          Server: "mock-cdn/1.0",
+          "CF-Cache-Status": "MISS",
+        });
+        res.end("MOCK_WEBP_BYTES");
+        return;
+      }
+      res.writeHead(404, { "Content-Type": "text/plain" });
+      res.end("Not Found");
+    });
+
     await new Promise<void>((resolve) => {
       server.listen(0, "127.0.0.1", () => resolve());
+    });
+    await new Promise<void>((resolve) => {
+      apiServer.listen(0, "127.0.0.1", () => resolve());
     });
 
     const address = server.address() as AddressInfo;
     baseUrl = `http://127.0.0.1:${address.port}`;
+    const apiAddress = apiServer.address() as AddressInfo;
+    apiBaseUrl = `http://127.0.0.1:${apiAddress.port}`;
   });
 
   after(async () => {
     await new Promise<void>((resolve, reject) => {
       server.close((err) => (err ? reject(err) : resolve()));
+    });
+    await new Promise<void>((resolve, reject) => {
+      apiServer.close((err) => (err ? reject(err) : resolve()));
     });
   });
 
@@ -460,5 +536,198 @@ describe("website-prober local mock smoke tests", () => {
       // Remove runs/ itself only if it is now empty
       await rmdir(runsRoot).catch(() => {});
     }
+  });
+
+  it("extracts Set-Cookie metadata without leaking values and captures bodySha256 and redirect location", async () => {
+    const config: TargetConfig = TargetConfigSchema.parse({
+      id: "smoke-signal-fidelity",
+      baseUrl,
+      networkLabel: "local-mock",
+      caps: {
+        maxRequests: 10,
+        timeoutMs: 3000,
+        abortOnChallenge: true,
+        abortOnRateLimit: true,
+      },
+      routes: {
+        open: "/open",
+        redirect: "/redirect",
+        cookies: "/cookies",
+      },
+      profiles: [{ name: "baseline", headers: {} }],
+      pacingLadder: [],
+    });
+
+    const observations = await runProbe(config);
+    assert.equal(observations.length, 3);
+
+    const openObs = observations[0];
+    const expectedOpenBody = JSON.stringify({ ok: true, route: "open" });
+    const expectedSha = createHash("sha256")
+      .update(expectedOpenBody)
+      .digest("hex");
+    assert.equal(openObs.bodySha256, expectedSha);
+    assert.equal(openObs.bytes, Buffer.byteLength(expectedOpenBody));
+    assert.equal(openObs.byteLength, openObs.bytes);
+    assert.equal(openObs.finalOrRedirectLocation, `${baseUrl}/open`);
+
+    const redirectObs = observations[1];
+    assert.equal(redirectObs.status, 302);
+    assert.equal(redirectObs.location, "/open");
+    assert.equal(redirectObs.finalOrRedirectLocation, `${baseUrl}/open`);
+
+    const cookieObs = observations[2];
+    assert.equal(cookieObs.cookies.length, 2);
+    assert.deepEqual(cookieObs.cookies[0], {
+      name: "session_id",
+      domain: ".example.invalid",
+      path: "/",
+      httpOnly: true,
+      secure: true,
+      sameSite: "Lax",
+    });
+    assert.deepEqual(cookieObs.cookies[1], {
+      name: "__cf_bm",
+      path: "/",
+      httpOnly: true,
+      sameSite: "None",
+    });
+
+    const hints = deriveRunnerHints(config.id, observations);
+    assert.deepEqual(hints.observedCookieNames, ["__cf_bm", "session_id"]);
+    assert.deepEqual(hints.observedCookieDomains, [".example.invalid"]);
+    assert.deepEqual(hints.redirectedRoutes, ["redirect"]);
+
+    // Ensure raw cookie values NEVER appear anywhere in observations or hints
+    const serialized = JSON.stringify({ observations, hints });
+    assert.ok(!serialized.includes("SUPER_SECRET_TOKEN_12345"));
+    assert.ok(!serialized.includes("SECRET_CF_VAL_999"));
+
+    // Direct unit check on parseSetCookieMetadata
+    const directParsed = parseSetCookieMetadata([
+      "token=DO_NOT_LEAK_ME; Domain=.test.invalid; Path=/api; Secure",
+    ]);
+    assert.deepEqual(directParsed, [
+      { name: "token", domain: ".test.invalid", path: "/api", secure: true },
+    ]);
+    assert.ok(!JSON.stringify(directParsed).includes("DO_NOT_LEAK_ME"));
+  });
+
+  it("supports host-split probing across HTML, API, and CDN origins", async () => {
+    const config: TargetConfig = TargetConfigSchema.parse({
+      id: "smoke-host-split",
+      baseUrl,
+      hosts: {
+        html: baseUrl,
+        api: apiBaseUrl,
+        cdn: apiBaseUrl,
+      },
+      hostOverrides: {
+        apiFeed: "api",
+      },
+      networkLabel: "local-mock",
+      caps: {
+        maxRequests: 10,
+        timeoutMs: 3000,
+        abortOnChallenge: true,
+        abortOnRateLimit: true,
+      },
+      routes: {
+        home: "/open",
+        apiFeed: "/v1/feed",
+        coverAsset: { path: "/cdn/cover.webp", host: "cdn" },
+      },
+      profiles: [{ name: "baseline", headers: {} }],
+      pacingLadder: [],
+    });
+
+    const observations = await runProbe(config);
+    assert.equal(observations.length, 3);
+
+    const homeObs = observations.find((o) => o.route === "home");
+    assert.equal(homeObs?.hostKey, "default");
+    assert.equal(homeObs?.url, `${baseUrl}/open`);
+    assert.equal(homeObs?.headers["server"], "mock-edge/1.0");
+
+    const apiObs = observations.find((o) => o.route === "apiFeed");
+    assert.equal(apiObs?.hostKey, "api");
+    assert.equal(apiObs?.url, `${apiBaseUrl}/v1/feed`);
+    assert.equal(apiObs?.headers["server"], "mock-api/2.0");
+
+    const cdnObs = observations.find((o) => o.route === "coverAsset");
+    assert.equal(cdnObs?.hostKey, "cdn");
+    assert.equal(cdnObs?.url, `${apiBaseUrl}/cdn/cover.webp`);
+    assert.equal(cdnObs?.headers["cf-cache-status"], "MISS");
+  });
+
+  it("supports opt-in cookie-jar landing-page ordering and cold-vs-warm transitions without leaking values", async () => {
+    const config: TargetConfig = TargetConfigSchema.parse({
+      id: "smoke-cookie-jar",
+      baseUrl,
+      networkLabel: "local-mock",
+      cookieJarMode: "session",
+      warmLandingFirst: true,
+      landingRoute: "home",
+      compareColdVsWarm: true,
+      caps: {
+        maxRequests: 10,
+        timeoutMs: 3000,
+        abortOnChallenge: true,
+        abortOnRateLimit: true,
+      },
+      routes: {
+        // Intentionally list gated before home to verify landing-page ordering
+        gated: "/session-gated",
+        home: "/landing",
+      },
+      profiles: [{ name: "baseline", headers: {} }],
+      pacingLadder: [{ delayMs: 5, count: 1 }],
+    });
+
+    const observations = await runProbe(config);
+    // 1 cold (gated -> 403) + 1 landing (home -> 200, sets sid) + 1 warm (gated -> 200) + 1 pacing (gated -> 200 with jar)
+    assert.equal(observations.length, 4);
+
+    assert.equal(observations[0].route, "gated");
+    assert.equal(observations[0].sessionStage, "cold");
+    assert.equal(observations[0].status, 403);
+    assert.equal(observations[0].classification, "forbidden_or_waf");
+    assert.equal(observations[0].sentCookieNames, undefined);
+
+    assert.equal(observations[1].route, "home");
+    assert.equal(observations[1].sessionStage, "landing");
+    assert.equal(observations[1].status, 200);
+    assert.deepEqual(observations[1].cookies, [
+      { name: "sid", path: "/", httpOnly: true },
+    ]);
+
+    assert.equal(observations[2].route, "gated");
+    assert.equal(observations[2].sessionStage, "warm");
+    assert.equal(observations[2].status, 200);
+    assert.equal(observations[2].classification, "open");
+    assert.deepEqual(observations[2].sentCookieNames, ["sid"]);
+
+    assert.equal(observations[3].phase, "pacing");
+    assert.equal(observations[3].sessionStage, "warm");
+    assert.equal(observations[3].status, 200);
+    assert.deepEqual(observations[3].sentCookieNames, ["sid"]);
+
+    const hints = deriveRunnerHints(config.id, observations);
+    assert.equal(hints.requiresSessionWarmup, true);
+    assert.ok(
+      hints.notes.some((n) => n.includes("Landing-page session warmup")),
+    );
+
+    const serialized = JSON.stringify({ observations, hints });
+    assert.ok(!serialized.includes("WARM_SECRET_VALUE_XYZ"));
+
+    // Verify maxRequests cap is still strictly enforced in session mode
+    const cappedSessionConfig: TargetConfig = TargetConfigSchema.parse({
+      ...config,
+      id: "smoke-cookie-jar-capped",
+      caps: { ...config.caps, maxRequests: 2 },
+    });
+    const cappedObs = await runProbe(cappedSessionConfig);
+    assert.equal(cappedObs.length, 2);
   });
 });

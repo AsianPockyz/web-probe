@@ -1,6 +1,6 @@
 import { z } from "zod";
 
-export const RUNNER_HINTS_SCHEMA_VERSION = "1.0.0";
+export const RUNNER_HINTS_SCHEMA_VERSION = "1.1.0";
 
 export const ProfileSchema = z.object({
   name: z.string().min(1),
@@ -12,6 +12,16 @@ export const PacingStepSchema = z.object({
   count: z.number().int().min(1),
 });
 
+export const RouteTargetSchema = z.union([
+  z.string().min(1),
+  z.object({
+    path: z.string().min(1),
+    host: z.string().min(1).optional(),
+  }),
+]);
+
+export const CookieJarModeSchema = z.enum(["stateless", "session"]);
+
 export const TargetConfigSchema = z.object({
   id: z
     .string()
@@ -21,7 +31,13 @@ export const TargetConfigSchema = z.object({
       "id must only contain letters, numbers, dots, underscores, or hyphens",
     ),
   baseUrl: z.string().url(),
+  hosts: z.record(z.string().min(1), z.string().url()).optional(),
+  hostOverrides: z.record(z.string().min(1), z.string().min(1)).optional(),
   networkLabel: z.string().min(1),
+  cookieJarMode: CookieJarModeSchema.default("stateless"),
+  warmLandingFirst: z.boolean().default(false),
+  landingRoute: z.string().min(1).optional(),
+  compareColdVsWarm: z.boolean().default(false),
   caps: z.object({
     maxRequests: z.number().int().min(1),
     timeoutMs: z.number().int().min(100),
@@ -29,7 +45,7 @@ export const TargetConfigSchema = z.object({
     abortOnRateLimit: z.boolean().default(true),
   }),
   routes: z
-    .record(z.string().min(1), z.string().min(1))
+    .record(z.string().min(1), RouteTargetSchema)
     .refine((routes) => Object.keys(routes).length > 0, {
       message: "routes must contain at least one route",
     }),
@@ -39,6 +55,8 @@ export const TargetConfigSchema = z.object({
 
 export type Profile = z.infer<typeof ProfileSchema>;
 export type PacingStep = z.infer<typeof PacingStepSchema>;
+export type RouteTarget = z.infer<typeof RouteTargetSchema>;
+export type CookieJarMode = z.infer<typeof CookieJarModeSchema>;
 export type TargetConfig = z.infer<typeof TargetConfigSchema>;
 
 export type BlockClassification =
@@ -51,18 +69,42 @@ export type BlockClassification =
 
 export type ProbePhase = "matrix" | "pacing";
 
+export type SessionStage = "cold" | "landing" | "warm";
+
+/**
+ * Structured Set-Cookie metadata ONLY.
+ * Raw cookie values, tokens, and secrets must NEVER be stored here.
+ */
+export interface CookieMetadata {
+  name: string;
+  domain?: string;
+  path?: string;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: string;
+}
+
 export interface ProbeObservation {
   phase: ProbePhase;
   requestIndex: number;
   profile: string;
   route: string;
+  hostKey?: string;
   url: string;
   timestamp: string;
   delayBeforeMs?: number;
+  cookieJarMode?: CookieJarMode;
+  sessionStage?: SessionStage;
+  sentCookieNames?: string[];
   status: number | null;
   classification: BlockClassification;
   durationMs: number;
   byteLength: number;
+  bytes: number;
+  bodySha256: string | null;
+  location?: string;
+  finalOrRedirectLocation?: string;
+  cookies: CookieMetadata[];
   headers: Record<string, string>;
   error?: string;
 }
@@ -75,5 +117,9 @@ export interface RunnerHints {
   requiresBrowserHeaders: boolean;
   rateLimited: boolean;
   suggestedMinDelayMs: number;
+  requiresSessionWarmup?: boolean;
+  observedCookieNames?: string[];
+  observedCookieDomains?: string[];
+  redirectedRoutes?: string[];
   notes: string[];
 }
