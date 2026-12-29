@@ -1,0 +1,15 @@
+node_modules/
+dist/
+runs/
+*.local.json
+*.local.yaml
+*.local.yml
+.env
+.env.*
+!.env.example
+.DS_Store
+*.log
+npm-debug.log*
+pnpm-debug.log*
+yarn-debug.log*
+yarn-error.log*
