@@ -3,9 +3,18 @@ import path from "node:path";
 import type {
   BlockClassification,
   CookieMetadata,
+  DetectedMediaFormat,
   ProbeObservation,
   RunnerHints,
 } from "./types.js";
+
+const CACHE_DIFF_HEADERS = [
+  "cache-control",
+  "age",
+  "etag",
+  "vary",
+  "cf-cache-status",
+] as const;
 
 export interface RunArtifacts {
   runDir: string;
@@ -45,6 +54,21 @@ export interface ClassificationTransition {
   after: BlockClassification;
 }
 
+export interface MediaIntegrityTransition {
+  key: string;
+  phase: string;
+  profile: string;
+  route: string;
+  sessionStage?: string;
+  field:
+    | "softBlock"
+    | "scrambleOrTileRisk"
+    | "isDecoyPayload"
+    | "contentMismatch";
+  before: boolean;
+  after: boolean;
+}
+
 export interface ObservationDiff {
   key: string;
   phase: string;
@@ -55,9 +79,17 @@ export interface ObservationDiff {
   status?: ValueDelta<number | null>;
   cfRay?: ValueDelta<string | null>;
   cfCacheStatus?: ValueDelta<string | null>;
+  altSvc?: ValueDelta<string | null>;
+  cacheHeaders?: Record<string, ValueDelta<string | null>>;
   location?: ValueDelta<string | null>;
   bodySha256?: ValueDelta<string | null>;
   bytes?: BytesDelta;
+  mediaFormat?: ValueDelta<DetectedMediaFormat | null>;
+  mediaDimensions?: ValueDelta<string | null>;
+  contentMismatch?: ValueDelta<boolean>;
+  isDecoyPayload?: ValueDelta<boolean>;
+  softBlock?: ValueDelta<boolean>;
+  scrambleOrTileRisk?: ValueDelta<boolean>;
   cookiesAdded: string[];
   cookiesRemoved: string[];
 }
@@ -70,6 +102,7 @@ export interface RunDiffReport {
   hasChanges: boolean;
   hintChanges: HintFlagChange[];
   classificationTransitions: ClassificationTransition[];
+  mediaIntegrityTransitions: MediaIntegrityTransition[];
   cookieSummary: {
     added: string[];
     removed: string[];
@@ -125,6 +158,14 @@ function getObsBytes(obs: ProbeObservation): number {
 
 function getObsLocation(obs: ProbeObservation): string | null {
   return obs.location ?? getHeader(obs.headers, "location");
+}
+
+function getObsMediaDimensions(obs: ProbeObservation): string | null {
+  const m = obs.media;
+  if (!m || m.width === undefined || m.height === undefined) {
+    return null;
+  }
+  return `${m.width}x${m.height}`;
 }
 
 function indexObservations(
@@ -200,6 +241,7 @@ export function computeRunDiff(
   const mapB = indexObservations(runB.observations);
 
   const classificationTransitions: ClassificationTransition[] = [];
+  const mediaIntegrityTransitions: MediaIntegrityTransition[] = [];
   const observationDiffs: ObservationDiff[] = [];
   const addedObservations: string[] = [];
   const removedObservations: string[] = [];
@@ -259,6 +301,110 @@ export function computeRunDiff(
     if (cfCacheA !== cfCacheB) {
       diff.cfCacheStatus = { before: cfCacheA, after: cfCacheB };
       changed = true;
+    }
+
+    const altSvcA = getHeader(obsA.headers, "alt-svc");
+    const altSvcB = getHeader(obsB.headers, "alt-svc");
+    if (altSvcA !== altSvcB) {
+      diff.altSvc = { before: altSvcA, after: altSvcB };
+      changed = true;
+    }
+
+    const cacheHeaderDeltas: Record<string, ValueDelta<string | null>> = {};
+    for (const headerName of CACHE_DIFF_HEADERS) {
+      const valA = getHeader(obsA.headers, headerName);
+      const valB = getHeader(obsB.headers, headerName);
+      if (valA !== valB) {
+        cacheHeaderDeltas[headerName] = { before: valA, after: valB };
+      }
+    }
+    if (Object.keys(cacheHeaderDeltas).length > 0) {
+      diff.cacheHeaders = cacheHeaderDeltas;
+      changed = true;
+    }
+
+    if (obsA.media !== undefined || obsB.media !== undefined) {
+      const formatA = obsA.media?.detectedFormat ?? null;
+      const formatB = obsB.media?.detectedFormat ?? null;
+      if (formatA !== formatB) {
+        diff.mediaFormat = { before: formatA, after: formatB };
+        changed = true;
+      }
+
+      const dimsA = getObsMediaDimensions(obsA);
+      const dimsB = getObsMediaDimensions(obsB);
+      if (dimsA !== dimsB) {
+        diff.mediaDimensions = { before: dimsA, after: dimsB };
+        changed = true;
+      }
+
+      const mismatchA = Boolean(obsA.media?.contentMismatch);
+      const mismatchB = Boolean(obsB.media?.contentMismatch);
+      if (mismatchA !== mismatchB) {
+        diff.contentMismatch = { before: mismatchA, after: mismatchB };
+        mediaIntegrityTransitions.push({
+          key,
+          phase: obsA.phase,
+          profile: obsA.profile,
+          route: obsA.route,
+          sessionStage: diff.sessionStage,
+          field: "contentMismatch",
+          before: mismatchA,
+          after: mismatchB,
+        });
+        changed = true;
+      }
+
+      const decoyA = Boolean(obsA.media?.isDecoyPayload);
+      const decoyB = Boolean(obsB.media?.isDecoyPayload);
+      if (decoyA !== decoyB) {
+        diff.isDecoyPayload = { before: decoyA, after: decoyB };
+        mediaIntegrityTransitions.push({
+          key,
+          phase: obsA.phase,
+          profile: obsA.profile,
+          route: obsA.route,
+          sessionStage: diff.sessionStage,
+          field: "isDecoyPayload",
+          before: decoyA,
+          after: decoyB,
+        });
+        changed = true;
+      }
+
+      const softBlockA = Boolean(obsA.media?.softBlock);
+      const softBlockB = Boolean(obsB.media?.softBlock);
+      if (softBlockA !== softBlockB) {
+        diff.softBlock = { before: softBlockA, after: softBlockB };
+        mediaIntegrityTransitions.push({
+          key,
+          phase: obsA.phase,
+          profile: obsA.profile,
+          route: obsA.route,
+          sessionStage: diff.sessionStage,
+          field: "softBlock",
+          before: softBlockA,
+          after: softBlockB,
+        });
+        changed = true;
+      }
+
+      const scrambleA = Boolean(obsA.media?.scrambleOrTileRisk);
+      const scrambleB = Boolean(obsB.media?.scrambleOrTileRisk);
+      if (scrambleA !== scrambleB) {
+        diff.scrambleOrTileRisk = { before: scrambleA, after: scrambleB };
+        mediaIntegrityTransitions.push({
+          key,
+          phase: obsA.phase,
+          profile: obsA.profile,
+          route: obsA.route,
+          sessionStage: diff.sessionStage,
+          field: "scrambleOrTileRisk",
+          before: scrambleA,
+          after: scrambleB,
+        });
+        changed = true;
+      }
     }
 
     const locA = getObsLocation(obsA);
@@ -332,6 +478,7 @@ export function computeRunDiff(
     hasChanges,
     hintChanges,
     classificationTransitions,
+    mediaIntegrityTransitions,
     cookieSummary: {
       added: cookiesAdded,
       removed: cookiesRemoved,
@@ -387,6 +534,18 @@ export function formatDiffReport(report: RunDiffReport): string {
     }
   }
 
+  if (report.mediaIntegrityTransitions.length > 0) {
+    lines.push("");
+    lines.push("Media & Integrity Transitions:");
+    for (const t of report.mediaIntegrityTransitions) {
+      const label =
+        t.field === "scrambleOrTileRisk"
+          ? "scrambleOrTileRisk (heuristic)"
+          : t.field;
+      lines.push(`  - [${t.key}] ${label}: ${String(t.before)} -> ${String(t.after)}`);
+    }
+  }
+
   if (
     report.cookieSummary.added.length > 0 ||
     report.cookieSummary.removed.length > 0
@@ -421,9 +580,52 @@ export function formatDiffReport(report: RunDiffReport): string {
           `      cf-cache-status: ${d.cfCacheStatus.before ?? "(none)"} -> ${d.cfCacheStatus.after ?? "(none)"}`,
         );
       }
+      if (d.altSvc) {
+        lines.push(
+          `      alt-svc: ${d.altSvc.before ?? "(none)"} -> ${d.altSvc.after ?? "(none)"}`,
+        );
+      }
+      if (d.cacheHeaders) {
+        for (const [headerName, delta] of Object.entries(d.cacheHeaders)) {
+          if (headerName === "cf-cache-status") continue;
+          lines.push(
+            `      ${headerName}: ${delta.before ?? "(none)"} -> ${delta.after ?? "(none)"}`,
+          );
+        }
+      }
       if (d.cfRay) {
         lines.push(
           `      cf-ray: ${d.cfRay.before ?? "(none)"} -> ${d.cfRay.after ?? "(none)"}`,
+        );
+      }
+      if (d.mediaFormat) {
+        lines.push(
+          `      media.detectedFormat: ${d.mediaFormat.before ?? "(none)"} -> ${d.mediaFormat.after ?? "(none)"}`,
+        );
+      }
+      if (d.mediaDimensions) {
+        lines.push(
+          `      media.dimensions: ${d.mediaDimensions.before ?? "(none)"} -> ${d.mediaDimensions.after ?? "(none)"}`,
+        );
+      }
+      if (d.contentMismatch) {
+        lines.push(
+          `      media.contentMismatch: ${String(d.contentMismatch.before)} -> ${String(d.contentMismatch.after)}`,
+        );
+      }
+      if (d.isDecoyPayload) {
+        lines.push(
+          `      media.isDecoyPayload: ${String(d.isDecoyPayload.before)} -> ${String(d.isDecoyPayload.after)}`,
+        );
+      }
+      if (d.softBlock) {
+        lines.push(
+          `      media.softBlock: ${String(d.softBlock.before)} -> ${String(d.softBlock.after)}`,
+        );
+      }
+      if (d.scrambleOrTileRisk) {
+        lines.push(
+          `      media.scrambleOrTileRisk (heuristic): ${String(d.scrambleOrTileRisk.before)} -> ${String(d.scrambleOrTileRisk.after)}`,
         );
       }
       if (d.location) {

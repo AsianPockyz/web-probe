@@ -22,6 +22,9 @@ const V1_1_ONLY_FIELDS = [
   "observedCookieNames",
   "observedCookieDomains",
   "redirectedRoutes",
+  "softBlockRoutes",
+  "scrambleOrTileRiskRoutes",
+  "mediaIntegrityIssues",
 ] as const;
 
 export type RunnerHintsValidationResult =

@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { classifyResponse } from "./classify.js";
+import { analyzeRunMediaIntegrity, inspectMediaBuffer } from "./media.js";
 import type {
   CookieJarMode,
   CookieMetadata,
@@ -15,6 +16,9 @@ const CAPTURED_HEADERS = [
   "server",
   "content-type",
   "cache-control",
+  "age",
+  "etag",
+  "vary",
   "cf-ray",
   "cf-cache-status",
   "cf-mitigated",
@@ -282,6 +286,7 @@ async function executeSingleRequest(params: {
   cookieJarMode: CookieJarMode;
   sessionStage: SessionStage;
   cookieJar?: InMemoryCookieJar;
+  inspectMedia: boolean;
 }): Promise<ProbeObservation> {
   const {
     phase,
@@ -295,6 +300,7 @@ async function executeSingleRequest(params: {
     cookieJarMode,
     sessionStage,
     cookieJar,
+    inspectMedia,
   } = params;
 
   const controller = new AbortController();
@@ -391,6 +397,14 @@ async function executeSingleRequest(params: {
     }
     if (delayBeforeMs !== undefined) {
       observation.delayBeforeMs = delayBeforeMs;
+    }
+    if (inspectMedia) {
+      observation.media = inspectMediaBuffer({
+        bytes: bodyBytes,
+        contentType: headers["content-type"],
+        status: response.status,
+        url,
+      });
     }
     return observation;
   } catch (err: unknown) {
@@ -493,6 +507,7 @@ export async function runProbe(
       cookieJarMode: params.cookieJarMode,
       sessionStage: params.sessionStage,
       cookieJar: params.cookieJar,
+      inspectMedia: config.inspectMedia ?? true,
     });
     observations.push(obs);
 
@@ -617,6 +632,10 @@ export async function runProbe(
         if (!cont) break;
       }
     }
+  }
+
+  if (config.inspectMedia ?? true) {
+    analyzeRunMediaIntegrity(observations);
   }
 
   return observations;

@@ -46,6 +46,7 @@ export const TargetConfigSchema = z.object({
   warmLandingFirst: z.boolean().default(false),
   landingRoute: z.string().min(1).optional(),
   compareColdVsWarm: z.boolean().default(false),
+  inspectMedia: z.boolean().default(true),
   caps: z.object({
     maxRequests: z.number().int().min(1),
     timeoutMs: z.number().int().min(100),
@@ -92,6 +93,37 @@ export interface CookieMetadata {
   sameSite?: string;
 }
 
+export type DetectedMediaFormat =
+  | "png"
+  | "jpeg"
+  | "webp"
+  | "gif"
+  | "avif"
+  | "html"
+  | "json"
+  | "text"
+  | "empty"
+  | "unknown";
+
+/**
+ * Compact HTTP-body media & integrity summary derived from magic bytes,
+ * headers, and cross-observation run heuristics.
+ * Note: `scrambleOrTileRisk` is a heuristic signal only, NOT proof of DRM.
+ */
+export interface MediaIntegrity {
+  detectedFormat: DetectedMediaFormat;
+  declaredContentType?: string;
+  contentMismatch: boolean;
+  isDecoyPayload: boolean;
+  width?: number;
+  height?: number;
+  aspectRatio?: number;
+  softBlock?: boolean;
+  softBlockReasons?: string[];
+  scrambleOrTileRisk?: boolean;
+  scrambleOrTileReasons?: string[];
+}
+
 export interface ProbeObservation {
   phase: ProbePhase;
   requestIndex: number;
@@ -114,6 +146,7 @@ export interface ProbeObservation {
   finalOrRedirectLocation?: string;
   cookies: CookieMetadata[];
   headers: Record<string, string>;
+  media?: MediaIntegrity;
   error?: string;
 }
 
@@ -129,6 +162,9 @@ export const RunnerHintsSchema = z.object({
   observedCookieNames: z.array(z.string().min(1)).optional(),
   observedCookieDomains: z.array(z.string().min(1)).optional(),
   redirectedRoutes: z.array(z.string().min(1)).optional(),
+  softBlockRoutes: z.array(z.string().min(1)).optional(),
+  scrambleOrTileRiskRoutes: z.array(z.string().min(1)).optional(),
+  mediaIntegrityIssues: z.array(z.string().min(1)).optional(),
   notes: z.array(z.string()),
 });
 

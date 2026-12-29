@@ -198,6 +198,45 @@ export function deriveRunnerHints(
   }
   const redirectedRoutes = [...redirectEntries.keys()].sort();
 
+  // Collect media integrity, soft-block, and heuristic scramble/tile signals.
+  const softBlockRouteSet = new Set<string>();
+  const scrambleRiskRouteSet = new Set<string>();
+  const mediaIssueSet = new Set<string>();
+
+  for (const obs of observations) {
+    const media = obs.media;
+    if (!media) continue;
+    if (media.softBlock || media.isDecoyPayload) {
+      softBlockRouteSet.add(obs.route);
+    }
+    if (media.scrambleOrTileRisk) {
+      scrambleRiskRouteSet.add(obs.route);
+    }
+    if (media.isDecoyPayload) {
+      mediaIssueSet.add(
+        `${obs.route}: decoy ${media.detectedFormat} payload (declared ${media.declaredContentType ?? "unknown"})`,
+      );
+    } else if (media.contentMismatch) {
+      mediaIssueSet.add(
+        `${obs.route}: content mismatch (declared ${media.declaredContentType ?? "unknown"}, detected ${media.detectedFormat})`,
+      );
+    }
+    if (media.softBlock && !media.isDecoyPayload) {
+      const reason = media.softBlockReasons?.[0] ?? "soft-block heuristic";
+      mediaIssueSet.add(`${obs.route}: soft-block (${reason})`);
+    }
+    if (media.scrambleOrTileRisk) {
+      const reason =
+        media.scrambleOrTileReasons?.[0] ??
+        "Heuristic signal (not proof of DRM)";
+      mediaIssueSet.add(`${obs.route}: scramble/tile risk (${reason})`);
+    }
+  }
+
+  const softBlockRoutes = [...softBlockRouteSet].sort();
+  const scrambleOrTileRiskRoutes = [...scrambleRiskRouteSet].sort();
+  const mediaIntegrityIssues = [...mediaIssueSet].sort();
+
   // Determine suggested minimum delay between requests.
   let maxRetryAfterMs = 0;
   const retryAfterValues: string[] = [];
@@ -303,6 +342,47 @@ export function deriveRunnerHints(
     );
   }
 
+  if (softBlockRoutes.length > 0) {
+    notes.push(
+      `Soft-block or decoy payload detected on route(s): ${softBlockRoutes.join(", ")}.`,
+    );
+  }
+
+  if (scrambleOrTileRiskRoutes.length > 0) {
+    notes.push(
+      `Scramble/tile risk heuristic (NOT proof of DRM) flagged on route(s): ${scrambleOrTileRiskRoutes.join(", ")}.`,
+    );
+  }
+
+  const mismatchOnlyRoutes = [
+    ...new Set(
+      observations
+        .filter(
+          (o) =>
+            o.media?.contentMismatch &&
+            !o.media.isDecoyPayload &&
+            !o.media.softBlock,
+        )
+        .map((o) => o.route),
+    ),
+  ].sort();
+  if (mismatchOnlyRoutes.length > 0) {
+    notes.push(
+      `Declared Content-Type vs. magic-byte mismatch observed on route(s): ${mismatchOnlyRoutes.join(", ")}.`,
+    );
+  }
+
+  const altSvcValues = [
+    ...new Set(
+      observations
+        .map((o) => getHeaderCaseInsensitive(o.headers, "alt-svc"))
+        .filter((v): v is string => Boolean(v)),
+    ),
+  ].sort();
+  if (altSvcValues.length > 0) {
+    notes.push(`Edge alt-svc header(s) observed: ${altSvcValues.join(" | ")}.`);
+  }
+
   const cfRayCount = observations.filter((o) =>
     Boolean(getHeaderCaseInsensitive(o.headers, "cf-ray")),
   ).length;
@@ -378,6 +458,15 @@ export function deriveRunnerHints(
   }
   if (redirectedRoutes.length > 0) {
     hints.redirectedRoutes = redirectedRoutes;
+  }
+  if (softBlockRoutes.length > 0) {
+    hints.softBlockRoutes = softBlockRoutes;
+  }
+  if (scrambleOrTileRiskRoutes.length > 0) {
+    hints.scrambleOrTileRiskRoutes = scrambleOrTileRiskRoutes;
+  }
+  if (mediaIntegrityIssues.length > 0) {
+    hints.mediaIntegrityIssues = mediaIntegrityIssues;
   }
 
   return hints;
