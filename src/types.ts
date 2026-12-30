@@ -31,6 +31,21 @@ export const RouteTargetSchema = z.union([
 
 export const CookieJarModeSchema = z.enum(["stateless", "session"]);
 
+export const BrowserCheckProviderSchema = z.enum([
+  "auto",
+  "playwright",
+  "cdp",
+]);
+
+export const BrowserCheckConfigSchema = z.object({
+  enabled: z.boolean().default(false),
+  maxRoutes: z.number().int().min(1).max(2).default(2),
+  timeoutMs: z.number().int().min(100).default(15000),
+  provider: BrowserCheckProviderSchema.default("auto"),
+  routes: z.array(z.string().min(1)).optional(),
+  cdpEndpoint: z.string().url().optional(),
+});
+
 export const TargetConfigSchema = z.object({
   id: z
     .string()
@@ -53,6 +68,12 @@ export const TargetConfigSchema = z.object({
   refererRoutes: z.array(z.string().min(1)).optional(),
   trackBundles: z.boolean().default(false),
   maxBundlesPerRun: z.number().int().min(1).max(20).default(5),
+  browserCheck: BrowserCheckConfigSchema.default({
+    enabled: false,
+    maxRoutes: 2,
+    timeoutMs: 15000,
+    provider: "auto",
+  }),
   caps: z.object({
     maxRequests: z.number().int().min(1),
     timeoutMs: z.number().int().min(100),
@@ -72,6 +93,8 @@ export type Profile = z.infer<typeof ProfileSchema>;
 export type PacingStep = z.infer<typeof PacingStepSchema>;
 export type RouteTarget = z.infer<typeof RouteTargetSchema>;
 export type CookieJarMode = z.infer<typeof CookieJarModeSchema>;
+export type BrowserCheckProvider = z.infer<typeof BrowserCheckProviderSchema>;
+export type BrowserCheckConfig = z.infer<typeof BrowserCheckConfigSchema>;
 export type TargetConfig = z.infer<typeof TargetConfigSchema>;
 
 export type BlockClassification =
@@ -82,9 +105,33 @@ export type BlockClassification =
   | "server_error"
   | "unreachable";
 
-export type ProbePhase = "matrix" | "pacing" | "sensitivity";
+export type ProbePhase = "matrix" | "pacing" | "sensitivity" | "browser";
+
+export type ProbeTransport = "fetch" | "browser";
 
 export type SessionStage = "cold" | "landing" | "warm";
+
+/**
+ * Compact fetch-vs.-browser differential summary for a single route.
+ * Only cookie names (never raw cookie values, tokens, or secrets) are recorded.
+ */
+export interface BrowserDifferentialSummary {
+  provider: "playwright" | "cdp" | "mock";
+  comparedAgainstRequestIndex?: number;
+  fetchStatus: number | null;
+  browserStatus: number | null;
+  statusDelta: boolean;
+  fetchFinalUrl: string | null;
+  browserFinalUrl: string | null;
+  redirectDelta: boolean;
+  fetchClassification: BlockClassification | null;
+  browserClassification: BlockClassification;
+  challengeDiscrepancy: boolean;
+  softBlockDiscrepancy: boolean;
+  cookieNamesAddedInBrowser: string[];
+  cookieNamesMissingInBrowser: string[];
+  hasMismatch: boolean;
+}
 
 export type RefererVariant = "stripped" | "origin";
 
@@ -167,6 +214,7 @@ export interface MediaIntegrity {
 
 export interface ProbeObservation {
   phase: ProbePhase;
+  transport?: ProbeTransport;
   requestIndex: number;
   profile: string;
   route: string;
@@ -193,6 +241,8 @@ export interface ProbeObservation {
   refererSensitive?: boolean;
   coldJarBlocked?: boolean;
   bundles?: BundleHashEntry[];
+  browserDiff?: BrowserDifferentialSummary;
+  browserCheckDiagnostic?: string;
   error?: string;
 }
 
@@ -224,6 +274,7 @@ export const RunnerHintsSchema = z.object({
   manifestDriftDetected: z.boolean().optional(),
   refererOrAuthSensitive: z.boolean().optional(),
   bundleChurnDetected: z.boolean().optional(),
+  browserDifferentialMismatch: z.boolean().optional(),
   apiFingerprintSummary: z
     .record(z.string().min(1), ApiFingerprintSummaryEntrySchema)
     .optional(),

@@ -9,7 +9,7 @@ import {
   type TargetConfigValidationResult,
 } from "./contract.js";
 import { diffRuns, formatDiffReport, type RunDiffReport } from "./diff.js";
-import { runProbe } from "./probe.js";
+import { runProbe, type RunProbeOptions } from "./probe.js";
 import {
   TargetConfigSchema,
   type ProbeObservation,
@@ -31,13 +31,14 @@ export interface CliRunResult {
 export async function runCli(
   configPath: string,
   runsRootDir: string = path.resolve(process.cwd(), "runs"),
+  probeOptions?: RunProbeOptions,
 ): Promise<CliRunResult> {
   const resolvedConfigPath = path.resolve(configPath);
   const rawText = await readFile(resolvedConfigPath, "utf-8");
   const rawJson: unknown = JSON.parse(rawText);
   const config = TargetConfigSchema.parse(rawJson);
 
-  const observations = await runProbe(config);
+  const observations = await runProbe(config, probeOptions);
   const hints = deriveRunnerHints(config.id, observations);
 
   const timestamp = formatSafeTimestamp();

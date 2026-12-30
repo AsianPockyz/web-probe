@@ -291,6 +291,26 @@ export function deriveRunnerHints(
     .sort();
   const bundleChurnDetected = churnedBundlePaths.length > 0;
 
+  // Collect opt-in browser differential results & non-fatal diagnostics.
+  const browserObservations = observations.filter(
+    (o) => o.transport === "browser" || o.browserDiff !== undefined,
+  );
+  const browserMismatchRoutes = [
+    ...new Set(
+      browserObservations
+        .filter((o) => o.browserDiff?.hasMismatch)
+        .map((o) => o.route),
+    ),
+  ].sort();
+  const browserDifferentialMismatch = browserMismatchRoutes.length > 0;
+  const browserDiagnostics = [
+    ...new Set(
+      observations
+        .map((o) => o.browserCheckDiagnostic)
+        .filter((d): d is string => Boolean(d)),
+    ),
+  ];
+
   // Determine suggested minimum delay between requests.
   let maxRetryAfterMs = 0;
   const retryAfterValues: string[] = [];
@@ -518,6 +538,22 @@ export function deriveRunnerHints(
     );
   }
 
+  for (const diag of browserDiagnostics) {
+    notes.push(diag);
+  }
+
+  if (browserObservations.length > 0) {
+    if (browserDifferentialMismatch) {
+      notes.push(
+        `Browser differential check detected fetch-vs.-browser mismatch on route(s): ${browserMismatchRoutes.join(", ")}.`,
+      );
+    } else {
+      notes.push(
+        `Browser differential check completed on ${browserObservations.length} route(s) with no fetch-vs.-browser discrepancies.`,
+      );
+    }
+  }
+
   if (observations.length > 0 && counts.open === observations.length) {
     notes.push("All probed routes responded open under tested profiles.");
   }
@@ -562,6 +598,9 @@ export function deriveRunnerHints(
   }
   if (bundleChurnDetected) {
     hints.bundleChurnDetected = true;
+  }
+  if (browserDifferentialMismatch) {
+    hints.browserDifferentialMismatch = true;
   }
   if (Object.keys(apiFingerprintSummary).length > 0) {
     hints.apiFingerprintSummary = apiFingerprintSummary;

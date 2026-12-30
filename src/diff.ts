@@ -7,6 +7,7 @@ import type {
   DetectedMediaFormat,
   ManifestEnvelopeShape,
   ProbeObservation,
+  ProbeTransport,
   RunnerHints,
 } from "./types.js";
 
@@ -44,9 +45,44 @@ export interface HintFlagChange {
     | "requiresSessionWarmup"
     | "manifestDriftDetected"
     | "refererOrAuthSensitive"
-    | "bundleChurnDetected";
+    | "bundleChurnDetected"
+    | "browserDifferentialMismatch";
   before: boolean | number;
   after: boolean | number;
+}
+
+export interface BrowserDiffEntry {
+  key: string;
+  profile: string;
+  route: string;
+  providerA: string | null;
+  providerB: string | null;
+  beforeHasMismatch: boolean | null;
+  afterHasMismatch: boolean | null;
+  statusDelta?: ValueDelta<boolean>;
+  redirectDelta?: ValueDelta<boolean>;
+  challengeDiscrepancy?: ValueDelta<boolean>;
+  softBlockDiscrepancy?: ValueDelta<boolean>;
+  browserStatus?: ValueDelta<number | null>;
+  browserFinalUrl?: ValueDelta<string | null>;
+  cookieNamesAddedDelta?: ValueDelta<string[]>;
+  cookieNamesMissingDelta?: ValueDelta<string[]>;
+}
+
+export interface TransportMismatchEntry {
+  run: "A" | "B";
+  key: string;
+  profile: string;
+  route: string;
+  provider: string;
+  fetchStatus: number | null;
+  browserStatus: number | null;
+  statusDelta: boolean;
+  redirectDelta: boolean;
+  challengeDiscrepancy: boolean;
+  softBlockDiscrepancy: boolean;
+  cookieNamesAddedInBrowser: string[];
+  cookieNamesMissingInBrowser: string[];
 }
 
 export interface ManifestFingerprintDelta {
@@ -125,6 +161,8 @@ export interface ObservationDiff {
   manifestRemovedKeys?: string[];
   refererSensitive?: ValueDelta<boolean>;
   coldJarBlocked?: ValueDelta<boolean>;
+  transport?: ValueDelta<ProbeTransport | null>;
+  browserHasMismatch?: ValueDelta<boolean>;
   bundleChanges?: BundleHashDelta[];
   cookiesAdded: string[];
   cookiesRemoved: string[];
@@ -143,6 +181,8 @@ export interface RunDiffReport {
   manifestChanges: ManifestFingerprintDelta[];
   bundleChurnDetected: boolean;
   bundleChanges: BundleHashDelta[];
+  browserDiffs?: BrowserDiffEntry[];
+  transportMismatches?: TransportMismatchEntry[];
   cookieSummary: {
     added: string[];
     removed: string[];
@@ -316,7 +356,8 @@ export function computeRunDiff(
       | "requiresSessionWarmup"
       | "manifestDriftDetected"
       | "refererOrAuthSensitive"
-      | "bundleChurnDetected",
+      | "bundleChurnDetected"
+      | "browserDifferentialMismatch",
   ) => {
     if (runA.hints[field] !== undefined || runB.hints[field] !== undefined) {
       const before = Boolean(runA.hints[field]);
@@ -331,6 +372,7 @@ export function computeRunDiff(
   compareOptionalBoolHint("manifestDriftDetected");
   compareOptionalBoolHint("refererOrAuthSensitive");
   compareOptionalBoolHint("bundleChurnDetected");
+  compareOptionalBoolHint("browserDifferentialMismatch");
 
   const mapA = indexObservations(runA.observations);
   const mapB = indexObservations(runB.observations);
@@ -582,6 +624,24 @@ export function computeRunDiff(
       }
     }
 
+    // Per-observation transport & browser differential mismatch deltas
+    if (obsA.transport !== undefined || obsB.transport !== undefined) {
+      const transA = obsA.transport ?? null;
+      const transB = obsB.transport ?? null;
+      if (transA !== transB) {
+        diff.transport = { before: transA, after: transB };
+        changed = true;
+      }
+    }
+    if (obsA.browserDiff !== undefined || obsB.browserDiff !== undefined) {
+      const misA = Boolean(obsA.browserDiff?.hasMismatch);
+      const misB = Boolean(obsB.browserDiff?.hasMismatch);
+      if (misA !== misB) {
+        diff.browserHasMismatch = { before: misA, after: misB };
+        changed = true;
+      }
+    }
+
     // Per-observation JS/WASM bundle hash diffs
     if (obsA.bundles !== undefined || obsB.bundles !== undefined) {
       const obsBundleDeltas = diffBundleLists(obsA.bundles, obsB.bundles);
@@ -634,6 +694,146 @@ export function computeRunDiff(
   const manifestDriftDetected = manifestChanges.length > 0;
   const bundleChurnDetected = bundleChanges.length > 0;
 
+  // Collect cross-run browser differential entries & per-run transport mismatches.
+  const browserDiffs: BrowserDiffEntry[] = [];
+  const transportMismatches: TransportMismatchEntry[] = [];
+  const allBrowserKeys = [...new Set([...mapA.keys(), ...mapB.keys()])];
+
+  for (const key of allBrowserKeys) {
+    const obsA = mapA.get(key);
+    const obsB = mapB.get(key);
+    const bdA = obsA?.browserDiff;
+    const bdB = obsB?.browserDiff;
+
+    if (bdA?.hasMismatch && obsA) {
+      transportMismatches.push({
+        run: "A",
+        key,
+        profile: obsA.profile,
+        route: obsA.route,
+        provider: bdA.provider,
+        fetchStatus: bdA.fetchStatus,
+        browserStatus: bdA.browserStatus,
+        statusDelta: bdA.statusDelta,
+        redirectDelta: bdA.redirectDelta,
+        challengeDiscrepancy: bdA.challengeDiscrepancy,
+        softBlockDiscrepancy: bdA.softBlockDiscrepancy,
+        cookieNamesAddedInBrowser: bdA.cookieNamesAddedInBrowser,
+        cookieNamesMissingInBrowser: bdA.cookieNamesMissingInBrowser,
+      });
+    }
+    if (bdB?.hasMismatch && obsB) {
+      transportMismatches.push({
+        run: "B",
+        key,
+        profile: obsB.profile,
+        route: obsB.route,
+        provider: bdB.provider,
+        fetchStatus: bdB.fetchStatus,
+        browserStatus: bdB.browserStatus,
+        statusDelta: bdB.statusDelta,
+        redirectDelta: bdB.redirectDelta,
+        challengeDiscrepancy: bdB.challengeDiscrepancy,
+        softBlockDiscrepancy: bdB.softBlockDiscrepancy,
+        cookieNamesAddedInBrowser: bdB.cookieNamesAddedInBrowser,
+        cookieNamesMissingInBrowser: bdB.cookieNamesMissingInBrowser,
+      });
+    }
+
+    if (!bdA && !bdB) continue;
+
+    const refObs = (obsB ?? obsA)!;
+    const entry: BrowserDiffEntry = {
+      key,
+      profile: refObs.profile,
+      route: refObs.route,
+      providerA: bdA?.provider ?? null,
+      providerB: bdB?.provider ?? null,
+      beforeHasMismatch: bdA ? bdA.hasMismatch : null,
+      afterHasMismatch: bdB ? bdB.hasMismatch : null,
+    };
+
+    let browserEntryChanged = entry.beforeHasMismatch !== entry.afterHasMismatch;
+
+    if ((bdA?.statusDelta ?? false) !== (bdB?.statusDelta ?? false)) {
+      entry.statusDelta = {
+        before: Boolean(bdA?.statusDelta),
+        after: Boolean(bdB?.statusDelta),
+      };
+      browserEntryChanged = true;
+    }
+    if ((bdA?.redirectDelta ?? false) !== (bdB?.redirectDelta ?? false)) {
+      entry.redirectDelta = {
+        before: Boolean(bdA?.redirectDelta),
+        after: Boolean(bdB?.redirectDelta),
+      };
+      browserEntryChanged = true;
+    }
+    if (
+      (bdA?.challengeDiscrepancy ?? false) !==
+      (bdB?.challengeDiscrepancy ?? false)
+    ) {
+      entry.challengeDiscrepancy = {
+        before: Boolean(bdA?.challengeDiscrepancy),
+        after: Boolean(bdB?.challengeDiscrepancy),
+      };
+      browserEntryChanged = true;
+    }
+    if (
+      (bdA?.softBlockDiscrepancy ?? false) !==
+      (bdB?.softBlockDiscrepancy ?? false)
+    ) {
+      entry.softBlockDiscrepancy = {
+        before: Boolean(bdA?.softBlockDiscrepancy),
+        after: Boolean(bdB?.softBlockDiscrepancy),
+      };
+      browserEntryChanged = true;
+    }
+    if ((bdA?.browserStatus ?? null) !== (bdB?.browserStatus ?? null)) {
+      entry.browserStatus = {
+        before: bdA?.browserStatus ?? null,
+        after: bdB?.browserStatus ?? null,
+      };
+      browserEntryChanged = true;
+    }
+    if ((bdA?.browserFinalUrl ?? null) !== (bdB?.browserFinalUrl ?? null)) {
+      entry.browserFinalUrl = {
+        before: bdA?.browserFinalUrl ?? null,
+        after: bdB?.browserFinalUrl ?? null,
+      };
+      browserEntryChanged = true;
+    }
+    const addedA = bdA?.cookieNamesAddedInBrowser ?? [];
+    const addedB = bdB?.cookieNamesAddedInBrowser ?? [];
+    if (addedA.join(",") !== addedB.join(",")) {
+      entry.cookieNamesAddedDelta = { before: addedA, after: addedB };
+      browserEntryChanged = true;
+    }
+    const missingA = bdA?.cookieNamesMissingInBrowser ?? [];
+    const missingB = bdB?.cookieNamesMissingInBrowser ?? [];
+    if (missingA.join(",") !== missingB.join(",")) {
+      entry.cookieNamesMissingDelta = { before: missingA, after: missingB };
+      browserEntryChanged = true;
+    }
+
+    if (browserEntryChanged || bdA?.hasMismatch || bdB?.hasMismatch) {
+      browserDiffs.push(entry);
+    }
+  }
+
+  const hasBrowserChanges = browserDiffs.some(
+    (b) =>
+      b.beforeHasMismatch !== b.afterHasMismatch ||
+      b.statusDelta !== undefined ||
+      b.redirectDelta !== undefined ||
+      b.challengeDiscrepancy !== undefined ||
+      b.softBlockDiscrepancy !== undefined ||
+      b.browserStatus !== undefined ||
+      b.browserFinalUrl !== undefined ||
+      b.cookieNamesAddedDelta !== undefined ||
+      b.cookieNamesMissingDelta !== undefined,
+  );
+
   const hasChanges =
     hintChanges.length > 0 ||
     observationDiffs.length > 0 ||
@@ -642,9 +842,10 @@ export function computeRunDiff(
     cookiesAdded.length > 0 ||
     cookiesRemoved.length > 0 ||
     manifestDriftDetected ||
-    bundleChurnDetected;
+    bundleChurnDetected ||
+    hasBrowserChanges;
 
-  return {
+  const report: RunDiffReport = {
     runDirA: runA.runDir,
     runDirB: runB.runDir,
     targetIdA: runA.hints.targetId,
@@ -665,6 +866,15 @@ export function computeRunDiff(
     addedObservations,
     removedObservations,
   };
+
+  if (browserDiffs.length > 0) {
+    report.browserDiffs = browserDiffs;
+  }
+  if (transportMismatches.length > 0) {
+    report.transportMismatches = transportMismatches;
+  }
+
+  return report;
 }
 
 export async function diffRuns(
@@ -687,6 +897,28 @@ export function formatDiffReport(report: RunDiffReport): string {
   if (!report.hasChanges) {
     lines.push("");
     lines.push("No differences detected between runs.");
+    if (report.transportMismatches && report.transportMismatches.length > 0) {
+      lines.push("");
+      lines.push("Transport Mismatches (fetch vs. browser):");
+      for (const m of report.transportMismatches) {
+        const flags: string[] = [];
+        if (m.statusDelta) {
+          flags.push(
+            `status ${String(m.fetchStatus)} vs ${String(m.browserStatus)}`,
+          );
+        }
+        if (m.redirectDelta) flags.push("redirectDelta");
+        if (m.challengeDiscrepancy) flags.push("challengeDiscrepancy");
+        if (m.softBlockDiscrepancy) flags.push("softBlockDiscrepancy");
+        if (m.cookieNamesAddedInBrowser.length > 0) {
+          flags.push(`+cookies=[${m.cookieNamesAddedInBrowser.join(", ")}]`);
+        }
+        if (m.cookieNamesMissingInBrowser.length > 0) {
+          flags.push(`-cookies=[${m.cookieNamesMissingInBrowser.join(", ")}]`);
+        }
+        lines.push(`  - [Run ${m.run} ${m.key}] (${m.provider}): ${flags.join(", ")}`);
+      }
+    }
     return lines.join("\n");
   }
 
@@ -763,6 +995,60 @@ export function formatDiffReport(report: RunDiffReport): string {
           ? ` (bytes: ${String(b.beforeBytes ?? "none")} -> ${String(b.afterBytes ?? "none")})`
           : "";
       lines.push(`  - [${b.kind}] ${b.path}: ${shortA} -> ${shortB}${bytesInfo}`);
+    }
+  }
+
+  if (report.browserDiffs && report.browserDiffs.length > 0) {
+    lines.push("");
+    lines.push("Browser Differential Changes:");
+    for (const bd of report.browserDiffs) {
+      const parts: string[] = [
+        `hasMismatch: ${String(bd.beforeHasMismatch)} -> ${String(bd.afterHasMismatch)}`,
+      ];
+      if (bd.browserStatus) {
+        parts.push(
+          `browserStatus: ${String(bd.browserStatus.before)} -> ${String(bd.browserStatus.after)}`,
+        );
+      }
+      if (bd.challengeDiscrepancy) {
+        parts.push(
+          `challengeDiscrepancy: ${String(bd.challengeDiscrepancy.before)} -> ${String(bd.challengeDiscrepancy.after)}`,
+        );
+      }
+      if (bd.softBlockDiscrepancy) {
+        parts.push(
+          `softBlockDiscrepancy: ${String(bd.softBlockDiscrepancy.before)} -> ${String(bd.softBlockDiscrepancy.after)}`,
+        );
+      }
+      if (bd.redirectDelta) {
+        parts.push(
+          `redirectDelta: ${String(bd.redirectDelta.before)} -> ${String(bd.redirectDelta.after)}`,
+        );
+      }
+      lines.push(`  - [${bd.key}] ${parts.join("; ")}`);
+    }
+  }
+
+  if (report.transportMismatches && report.transportMismatches.length > 0) {
+    lines.push("");
+    lines.push("Transport Mismatches (fetch vs. browser):");
+    for (const m of report.transportMismatches) {
+      const flags: string[] = [];
+      if (m.statusDelta) {
+        flags.push(
+          `status ${String(m.fetchStatus)} vs ${String(m.browserStatus)}`,
+        );
+      }
+      if (m.redirectDelta) flags.push("redirectDelta");
+      if (m.challengeDiscrepancy) flags.push("challengeDiscrepancy");
+      if (m.softBlockDiscrepancy) flags.push("softBlockDiscrepancy");
+      if (m.cookieNamesAddedInBrowser.length > 0) {
+        flags.push(`+cookies=[${m.cookieNamesAddedInBrowser.join(", ")}]`);
+      }
+      if (m.cookieNamesMissingInBrowser.length > 0) {
+        flags.push(`-cookies=[${m.cookieNamesMissingInBrowser.join(", ")}]`);
+      }
+      lines.push(`  - [Run ${m.run} ${m.key}] (${m.provider}): ${flags.join(", ")}`);
     }
   }
 
@@ -891,6 +1177,16 @@ export function formatDiffReport(report: RunDiffReport): string {
       if (d.coldJarBlocked) {
         lines.push(
           `      coldJarBlocked: ${String(d.coldJarBlocked.before)} -> ${String(d.coldJarBlocked.after)}`,
+        );
+      }
+      if (d.transport) {
+        lines.push(
+          `      transport: ${d.transport.before ?? "(none)"} -> ${d.transport.after ?? "(none)"}`,
+        );
+      }
+      if (d.browserHasMismatch) {
+        lines.push(
+          `      browserDiff.hasMismatch: ${String(d.browserHasMismatch.before)} -> ${String(d.browserHasMismatch.after)}`,
         );
       }
       if (d.bundleChanges && d.bundleChanges.length > 0) {

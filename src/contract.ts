@@ -31,6 +31,7 @@ const V1_2_ONLY_FIELDS = [
   "manifestDriftDetected",
   "refererOrAuthSensitive",
   "bundleChurnDetected",
+  "browserDifferentialMismatch",
   "apiFingerprintSummary",
 ] as const;
 

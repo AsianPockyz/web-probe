@@ -1,4 +1,11 @@
 import { createHash } from "node:crypto";
+import {
+  computeBrowserDifferentialSummary,
+  createBrowserAdapter,
+  detectBrowserCapability,
+  sanitizeCookieMetadata,
+  type BrowserDifferentialAdapter,
+} from "./browser.js";
 import { classifyResponse } from "./classify.js";
 import { inspectManifestBuffer } from "./manifest.js";
 import { analyzeRunMediaIntegrity, inspectMediaBuffer } from "./media.js";
@@ -56,6 +63,23 @@ function pickHeaders(headers: Headers): Record<string, string> {
   for (const name of CAPTURED_HEADERS) {
     const value = headers.get(name);
     if (value !== null) {
+      result[name] = value;
+    }
+  }
+  return result;
+}
+
+function pickRecordHeaders(
+  headers: Record<string, string>,
+): Record<string, string> {
+  const lowerMap = new Map<string, string>();
+  for (const [key, value] of Object.entries(headers)) {
+    lowerMap.set(key.toLowerCase(), value);
+  }
+  const result: Record<string, string> = {};
+  for (const name of CAPTURED_HEADERS) {
+    const value = lowerMap.get(name);
+    if (value !== undefined) {
       result[name] = value;
     }
   }
@@ -543,6 +567,7 @@ async function executeSingleRequest(params: {
 
     const observation: ProbeObservation = {
       phase,
+      transport: "fetch",
       requestIndex,
       profile: profile.name,
       route: routeName,
@@ -633,6 +658,7 @@ async function executeSingleRequest(params: {
     const classification = classifyResponse(null, {}, "", err);
     const observation: ProbeObservation = {
       phase,
+      transport: "fetch",
       requestIndex,
       profile: profile.name,
       route: routeName,
@@ -737,8 +763,42 @@ async function fetchBundleHash(params: {
   }
 }
 
+export interface RunProbeOptions {
+  browserAdapter?: BrowserDifferentialAdapter | null;
+  detectBrowser?: typeof detectBrowserCapability;
+}
+
+const HARD_MAX_BROWSER_ROUTES = 2;
+
+async function navigateWithTimeout(
+  adapter: BrowserDifferentialAdapter,
+  request: Parameters<BrowserDifferentialAdapter["navigate"]>[0],
+  timeoutMs: number,
+): Promise<Awaited<ReturnType<BrowserDifferentialAdapter["navigate"]>>> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    return await Promise.race([
+      adapter.navigate(request),
+      new Promise<never>((_, reject) => {
+        timer = setTimeout(() => {
+          reject(
+            new Error(
+              `Browser navigation timed out after ${timeoutMs}ms for ${request.url}`,
+            ),
+          );
+        }, timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer !== undefined) {
+      clearTimeout(timer);
+    }
+  }
+}
+
 export async function runProbe(
   config: TargetConfig,
+  options?: RunProbeOptions,
 ): Promise<ProbeObservation[]> {
   const observations: ProbeObservation[] = [];
   const routeEntries = Object.entries(config.routes);
@@ -1160,6 +1220,224 @@ export async function runProbe(
 
   if (config.inspectMedia ?? true) {
     analyzeRunMediaIntegrity(observations);
+  }
+
+  // Phase 3 (Opt-In): Capped Fetch-vs.-Browser Differential Pass
+  const browserCfg = config.browserCheck;
+  if (browserCfg?.enabled) {
+    const recordDiagnostic = (message: string) => {
+      if (observations.length > 0) {
+        observations[0].browserCheckDiagnostic = message;
+      }
+    };
+
+    if (aborted || requestCount >= config.caps.maxRequests) {
+      recordDiagnostic(
+        `Browser differential check skipped: HTTP probe ${aborted ? "aborted on safety stop" : "reached caps.maxRequests"}.`,
+      );
+    } else {
+      let adapter: BrowserDifferentialAdapter | null = null;
+      const effectiveTimeoutMs = Math.min(
+        browserCfg.timeoutMs ?? 15000,
+        config.caps.timeoutMs,
+      );
+
+      if (options?.browserAdapter !== undefined) {
+        adapter = options.browserAdapter;
+        if (!adapter) {
+          recordDiagnostic(
+            `Browser differential check skipped (provider=${browserCfg.provider}): no browser adapter available.`,
+          );
+        }
+      } else {
+        const detector = options?.detectBrowser ?? detectBrowserCapability;
+        const capability = await detector({
+          provider: browserCfg.provider,
+          cdpEndpoint: browserCfg.cdpEndpoint,
+        });
+        if (!capability.available) {
+          recordDiagnostic(
+            `Browser differential check skipped (provider=${browserCfg.provider}): ${capability.reason}`,
+          );
+        } else {
+          try {
+            adapter = await createBrowserAdapter(capability, {
+              cdpEndpoint: browserCfg.cdpEndpoint,
+              timeoutMs: effectiveTimeoutMs,
+            });
+            if (!adapter) {
+              recordDiagnostic(
+                `Browser differential check skipped (provider=${capability.provider}): adapter initialization returned null.`,
+              );
+            }
+          } catch (err: unknown) {
+            recordDiagnostic(
+              `Browser differential check skipped (provider=${capability.provider}): ${formatError(err)}`,
+            );
+          }
+        }
+      }
+
+      if (adapter) {
+        const maxBrowserRoutes = Math.max(
+          1,
+          Math.min(
+            browserCfg.maxRoutes ?? HARD_MAX_BROWSER_ROUTES,
+            HARD_MAX_BROWSER_ROUTES,
+          ),
+        );
+        const requestedRoutes =
+          browserCfg.routes && browserCfg.routes.length > 0
+            ? browserCfg.routes.filter((r) => config.routes[r] !== undefined)
+            : routeEntries.map(([name]) => name);
+        const targetRoutes = requestedRoutes.slice(0, maxBrowserRoutes);
+        const browserProfile = config.profiles[config.profiles.length - 1];
+
+        try {
+          for (const routeName of targetRoutes) {
+            if (aborted || requestCount >= config.caps.maxRequests) {
+              break;
+            }
+            const routeDef = config.routes[routeName];
+            const { url, hostKey } = resolveRouteTarget(
+              routeName,
+              routeDef,
+              config,
+            );
+            requestCount += 1;
+
+            const timestamp = new Date().toISOString();
+            const startedAt = performance.now();
+            let browserObs: ProbeObservation;
+
+            try {
+              const nav = await navigateWithTimeout(
+                adapter,
+                {
+                  url,
+                  route: routeName,
+                  profile: browserProfile.name,
+                  headers: { ...browserProfile.headers },
+                  timeoutMs: effectiveTimeoutMs,
+                },
+                effectiveTimeoutMs,
+              );
+
+              const headers = pickRecordHeaders(nav.headers ?? {});
+              const cookies = sanitizeCookieMetadata(
+                (nav.cookies ?? []) as Array<
+                  Partial<CookieMetadata> & Record<string, unknown>
+                >,
+              );
+              const classification = classifyResponse(
+                nav.status,
+                headers,
+                nav.bodySnippet ?? "",
+                nav.error,
+              );
+              const location = headers["location"];
+              const finalOrRedirectLocation =
+                nav.finalUrl ??
+                (location ? resolveLocationUrl(url, location) : url);
+
+              browserObs = {
+                phase: "browser",
+                transport: "browser",
+                requestIndex: requestCount,
+                profile: browserProfile.name,
+                route: routeName,
+                hostKey,
+                url,
+                timestamp,
+                cookieJarMode: effectiveJarMode,
+                sessionStage: "cold",
+                status: nav.status,
+                classification,
+                durationMs:
+                  typeof nav.durationMs === "number"
+                    ? nav.durationMs
+                    : Math.round(performance.now() - startedAt),
+                byteLength: nav.byteLength,
+                bytes: nav.byteLength,
+                bodySha256: nav.bodySha256,
+                finalOrRedirectLocation,
+                cookies,
+                headers,
+              };
+
+              if (location !== undefined) {
+                browserObs.location = location;
+              }
+              if (nav.error) {
+                browserObs.error = nav.error;
+              }
+              if ((config.inspectMedia ?? true) && nav.bodyBytes) {
+                browserObs.media = inspectMediaBuffer({
+                  bytes: nav.bodyBytes,
+                  contentType: headers["content-type"],
+                  status: nav.status ?? 0,
+                  url: finalOrRedirectLocation,
+                });
+              }
+            } catch (err: unknown) {
+              const durationMs = Math.round(performance.now() - startedAt);
+              browserObs = {
+                phase: "browser",
+                transport: "browser",
+                requestIndex: requestCount,
+                profile: browserProfile.name,
+                route: routeName,
+                hostKey,
+                url,
+                timestamp,
+                cookieJarMode: effectiveJarMode,
+                sessionStage: "cold",
+                status: null,
+                classification: classifyResponse(null, {}, "", err),
+                durationMs,
+                byteLength: 0,
+                bytes: 0,
+                bodySha256: null,
+                cookies: [],
+                headers: {},
+                error: formatError(err),
+              };
+            }
+
+            const fetchObs =
+              observations.find(
+                (o) =>
+                  o.transport !== "browser" &&
+                  o.phase === "matrix" &&
+                  o.profile === browserProfile.name &&
+                  o.route === routeName,
+              ) ??
+              observations.find(
+                (o) => o.transport !== "browser" && o.route === routeName,
+              );
+
+            browserObs.browserDiff = computeBrowserDifferentialSummary({
+              provider: adapter.provider,
+              fetchObs,
+              browserObs,
+            });
+
+            observations.push(browserObs);
+
+            if (shouldAbortClassification(browserObs.classification)) {
+              aborted = true;
+              break;
+            }
+          }
+        } finally {
+          try {
+            await adapter.close();
+          } catch {
+            // ignore close errors so probe results are preserved
+          }
+        }
+      }
+    }
   }
 
   // Annotate refererSensitive flags after media analysis so soft-block/decoy differences are caught

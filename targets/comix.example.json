@@ -13,6 +13,12 @@
   "networkLabel": "residential-home",
   "cookieJarMode": "stateless",
   "warmLandingFirst": false,
+  "browserCheck": {
+    "enabled": false,
+    "maxRoutes": 2,
+    "timeoutMs": 15000,
+    "provider": "auto"
+  },
   "caps": {
     "maxRequests": 16,
     "timeoutMs": 12000,
