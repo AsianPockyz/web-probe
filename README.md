@@ -1,6 +1,6 @@
 # web-probe (`website-prober`)
 
-Standalone HTTP & edge-behavior prober for fingerprinting anti-scraping, Cloudflare/WAF gating, session/cookie behavior, and rate limits to inform downstream Suwatte source runners.
+Standalone HTTP & edge-behavior prober for fingerprinting anti-scraping, Cloudflare/WAF gating, session/cookie behavior, and rate limits to inform downstream source runners.
 
 ## Requirements
 
@@ -62,7 +62,7 @@ Every probe run emits a schema-versioned `runner_hints.json` artifact alongside 
 
 ---
 
-## Mapping Hints to Suwatte Source Runners
+## Mapping Hints to Source Runners
 
 Use `runner_hints.json` to select the minimal runner strategy needed for a target:
 
