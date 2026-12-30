@@ -1,12 +1,15 @@
 import { createHash } from "node:crypto";
 import { classifyResponse } from "./classify.js";
+import { inspectManifestBuffer } from "./manifest.js";
 import { analyzeRunMediaIntegrity, inspectMediaBuffer } from "./media.js";
 import type {
+  BundleHashEntry,
   CookieJarMode,
   CookieMetadata,
   ProbeObservation,
   ProbePhase,
   Profile,
+  RefererVariant,
   RouteTarget,
   SessionStage,
   TargetConfig,
@@ -274,6 +277,157 @@ function formatError(err: unknown): string {
   return String(err);
 }
 
+function getAllowedOrigins(config: TargetConfig): Set<string> {
+  const origins = new Set<string>();
+  try {
+    origins.add(new URL(config.baseUrl).origin);
+  } catch {
+    // ignore
+  }
+  if (config.hosts) {
+    for (const hostUrl of Object.values(config.hosts)) {
+      try {
+        origins.add(new URL(hostUrl).origin);
+      } catch {
+        // ignore
+      }
+    }
+  }
+  return origins;
+}
+
+function classifyBundleKind(
+  pathname: string,
+  contentType?: string,
+): "js" | "wasm" | null {
+  const lowerPath = pathname.toLowerCase();
+  const lowerCt = (contentType ?? "").split(";")[0]?.trim().toLowerCase() ?? "";
+  if (lowerPath.endsWith(".wasm") || lowerCt === "application/wasm") {
+    return "wasm";
+  }
+  if (
+    lowerPath.endsWith(".js") ||
+    lowerPath.endsWith(".mjs") ||
+    lowerPath.endsWith(".cjs") ||
+    lowerCt === "application/javascript" ||
+    lowerCt === "text/javascript" ||
+    lowerCt === "application/x-javascript"
+  ) {
+    return "js";
+  }
+  return null;
+}
+
+export function extractBundleReferencesFromHtml(
+  html: string,
+  pageUrl: string,
+  allowedOrigins: Set<string>,
+): Array<{ url: string; path: string; kind: "js" | "wasm" }> {
+  const found: Array<{ url: string; path: string; kind: "js" | "wasm" }> = [];
+  const seenPaths = new Set<string>();
+
+  const addCandidate = (rawRef: string, defaultKind?: "js" | "wasm") => {
+    const trimmed = rawRef.trim();
+    if (!trimmed || trimmed.startsWith("data:") || trimmed.startsWith("javascript:")) {
+      return;
+    }
+    let resolved: URL;
+    try {
+      resolved = new URL(trimmed, pageUrl);
+    } catch {
+      return;
+    }
+    if (resolved.protocol !== "http:" && resolved.protocol !== "https:") {
+      return;
+    }
+    if (!allowedOrigins.has(resolved.origin)) {
+      return;
+    }
+    const kind = classifyBundleKind(resolved.pathname) ?? defaultKind ?? null;
+    if (!kind) return;
+    if (seenPaths.has(resolved.pathname)) return;
+    seenPaths.add(resolved.pathname);
+    found.push({
+      url: resolved.toString(),
+      path: resolved.pathname,
+      kind,
+    });
+  };
+
+  // <script ... src="...">
+  const scriptSrcRe = /<script\b[^>]*\bsrc\s*=\s*(?:"([^"]+)"|'([^']+)')/gi;
+  let m: RegExpExecArray | null;
+  while ((m = scriptSrcRe.exec(html)) !== null) {
+    const ref = m[1] ?? m[2];
+    if (ref) addCandidate(ref, "js");
+  }
+
+  // <link ... rel="modulepreload"|"preload" ... href="...">
+  const linkTagRe = /<link\b[^>]*>/gi;
+  while ((m = linkTagRe.exec(html)) !== null) {
+    const tag = m[0];
+    const isScriptPreload =
+      /\brel\s*=\s*(?:"[^"]*modulepreload[^"]*"|'[^']*modulepreload[^']*')/i.test(tag) ||
+      /\bas\s*=\s*(?:"(?:script|fetch)"|'(?:script|fetch)')/i.test(tag);
+    if (!isScriptPreload) continue;
+    const hrefMatch = /\bhref\s*=\s*(?:"([^"]+)"|'([^']+)')/i.exec(tag);
+    const ref = hrefMatch?.[1] ?? hrefMatch?.[2];
+    if (ref) addCandidate(ref);
+  }
+
+  // Explicit .wasm URLs referenced in inline scripts or attributes
+  const wasmRefRe = /(?:"([^"'\s]+\.wasm(?:\?[^"'\s]*)?)"|'([^"'\s]+\.wasm(?:\?[^"'\s]*)?)')/gi;
+  while ((m = wasmRefRe.exec(html)) !== null) {
+    const ref = m[1] ?? m[2];
+    if (ref) addCandidate(ref, "wasm");
+  }
+
+  return found;
+}
+
+function hasHeaderCaseInsensitive(
+  headers: Record<string, string>,
+  name: string,
+): boolean {
+  const target = name.toLowerCase();
+  return Object.keys(headers).some((k) => k.toLowerCase() === target);
+}
+
+function stripHeadersCaseInsensitive(
+  headers: Record<string, string>,
+  names: string[],
+): Record<string, string> {
+  const lowerSet = new Set(names.map((n) => n.toLowerCase()));
+  const result: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    if (!lowerSet.has(k.toLowerCase())) {
+      result[k] = v;
+    }
+  }
+  return result;
+}
+
+function isBlockedOrBadResponse(obs: ProbeObservation): boolean {
+  return (
+    obs.classification === "forbidden_or_waf" ||
+    obs.classification === "challenge" ||
+    (obs.status !== null && obs.status >= 400) ||
+    Boolean(obs.media?.softBlock) ||
+    Boolean(obs.media?.isDecoyPayload)
+  );
+}
+
+function isCleanOpenResponse(obs: ProbeObservation): boolean {
+  return (
+    obs.classification === "open" &&
+    obs.status !== null &&
+    obs.status >= 200 &&
+    obs.status < 300 &&
+    !obs.media?.softBlock &&
+    !obs.media?.isDecoyPayload
+  );
+}
+
 async function executeSingleRequest(params: {
   phase: ProbePhase;
   requestIndex: number;
@@ -287,7 +441,12 @@ async function executeSingleRequest(params: {
   sessionStage: SessionStage;
   cookieJar?: InMemoryCookieJar;
   inspectMedia: boolean;
-}): Promise<ProbeObservation> {
+  fingerprintManifests: boolean;
+  trackBundles: boolean;
+  headerOverrides?: Record<string, string>;
+  stripHeaders?: string[];
+  refererVariant?: RefererVariant;
+}): Promise<{ observation: ProbeObservation; htmlText?: string }> {
   const {
     phase,
     requestIndex,
@@ -301,6 +460,11 @@ async function executeSingleRequest(params: {
     sessionStage,
     cookieJar,
     inspectMedia,
+    fingerprintManifests,
+    trackBundles,
+    headerOverrides,
+    stripHeaders,
+    refererVariant,
   } = params;
 
   const controller = new AbortController();
@@ -308,7 +472,16 @@ async function executeSingleRequest(params: {
   const startedAt = performance.now();
   const timestamp = new Date().toISOString();
 
-  const outgoingHeaders: Record<string, string> = { ...profile.headers };
+  let outgoingHeaders: Record<string, string> = { ...profile.headers };
+  if (stripHeaders && stripHeaders.length > 0) {
+    outgoingHeaders = stripHeadersCaseInsensitive(outgoingHeaders, stripHeaders);
+  }
+  if (headerOverrides) {
+    for (const [k, v] of Object.entries(headerOverrides)) {
+      outgoingHeaders = stripHeadersCaseInsensitive(outgoingHeaders, [k]);
+      outgoingHeaders[k] = v;
+    }
+  }
   let sentCookieNames: string[] = [];
 
   if (cookieJarMode === "session" && cookieJar) {
@@ -398,6 +571,9 @@ async function executeSingleRequest(params: {
     if (delayBeforeMs !== undefined) {
       observation.delayBeforeMs = delayBeforeMs;
     }
+    if (refererVariant !== undefined) {
+      observation.refererVariant = refererVariant;
+    }
     if (inspectMedia) {
       observation.media = inspectMediaBuffer({
         bytes: bodyBytes,
@@ -406,7 +582,52 @@ async function executeSingleRequest(params: {
         url,
       });
     }
-    return observation;
+    if (fingerprintManifests && classification === "open") {
+      const manifestFingerprint = inspectManifestBuffer({
+        bytes: bodyBytes,
+        contentType: headers["content-type"],
+      });
+      if (manifestFingerprint) {
+        observation.manifestFingerprint = manifestFingerprint;
+      }
+    }
+
+    let htmlText: string | undefined;
+    if (trackBundles && classification === "open") {
+      const parsedUrl = new URL(url);
+      const directKind = classifyBundleKind(
+        parsedUrl.pathname,
+        headers["content-type"],
+      );
+      if (directKind) {
+        observation.bundles = [
+          {
+            path: parsedUrl.pathname,
+            kind: directKind,
+            sha256: bodySha256,
+            byteLength,
+            status: response.status,
+          },
+        ];
+      } else {
+        const ct = (headers["content-type"] ?? "").toLowerCase();
+        if (
+          ct.includes("text/html") ||
+          bodySnippet.trimStart().startsWith("<")
+        ) {
+          // Decode up to 256 KiB of HTML for bundle entrypoint discovery only (never persisted)
+          const htmlBytes = bodyBytes.subarray(
+            0,
+            Math.min(byteLength, 256 * 1024),
+          );
+          htmlText = new TextDecoder("utf-8", { fatal: false }).decode(
+            htmlBytes,
+          );
+        }
+      }
+    }
+
+    return { observation, htmlText };
   } catch (err: unknown) {
     const durationMs = Math.round(performance.now() - startedAt);
     const classification = classifyResponse(null, {}, "", err);
@@ -436,7 +657,81 @@ async function executeSingleRequest(params: {
     if (delayBeforeMs !== undefined) {
       observation.delayBeforeMs = delayBeforeMs;
     }
-    return observation;
+    if (refererVariant !== undefined) {
+      observation.refererVariant = refererVariant;
+    }
+    return { observation };
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function fetchBundleHash(params: {
+  url: string;
+  path: string;
+  kind: "js" | "wasm";
+  profile: Profile;
+  timeoutMs: number;
+  cookieJarMode: CookieJarMode;
+  cookieJar?: InMemoryCookieJar;
+}): Promise<{
+  entry: BundleHashEntry;
+  classification: ReturnType<typeof classifyResponse>;
+}> {
+  const { url, path: bundlePath, kind, profile, timeoutMs, cookieJarMode, cookieJar } = params;
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+  const outgoingHeaders: Record<string, string> = { ...profile.headers };
+  if (cookieJarMode === "session" && cookieJar) {
+    const matched = cookieJar.getCookieHeader(url);
+    if (matched.headerValue) {
+      outgoingHeaders["Cookie"] = matched.headerValue;
+    }
+  }
+
+  try {
+    const response = await fetch(url, {
+      method: "GET",
+      headers: outgoingHeaders,
+      redirect: "manual",
+      signal: controller.signal,
+    });
+    const buffer = await response.arrayBuffer();
+    const bodyBytes = new Uint8Array(buffer);
+    const sha256 = createHash("sha256").update(bodyBytes).digest("hex");
+    const snippetBytes = bodyBytes.subarray(
+      0,
+      Math.min(bodyBytes.byteLength, BODY_SNIPPET_MAX_BYTES),
+    );
+    const snippet = new TextDecoder("utf-8", { fatal: false }).decode(
+      snippetBytes,
+    );
+    const headers = pickHeaders(response.headers);
+    const classification = classifyResponse(response.status, headers, snippet);
+
+    return {
+      entry: {
+        path: bundlePath,
+        kind,
+        sha256,
+        byteLength: bodyBytes.byteLength,
+        status: response.status,
+      },
+      classification,
+    };
+  } catch (err: unknown) {
+    const classification = classifyResponse(null, {}, "", err);
+    return {
+      entry: {
+        path: bundlePath,
+        kind,
+        sha256: "",
+        byteLength: 0,
+        status: null,
+      },
+      classification,
+    };
   } finally {
     clearTimeout(timer);
   }
@@ -450,9 +745,10 @@ export async function runProbe(
   let requestCount = 0;
   let aborted = false;
 
-  const effectiveJarMode: CookieJarMode = config.warmLandingFirst
-    ? "session"
-    : config.cookieJarMode;
+  const effectiveJarMode: CookieJarMode =
+    config.warmLandingFirst || config.compareColdVsWarm
+      ? "session"
+      : config.cookieJarMode;
 
   const landingRouteName = config.landingRoute
     ? config.landingRoute
@@ -466,11 +762,22 @@ export async function runProbe(
     );
   }
 
-  const shouldAbort = (obs: ProbeObservation): boolean => {
-    if (obs.classification === "challenge" && config.caps.abortOnChallenge) {
+  const allowedOrigins = getAllowedOrigins(config);
+  const htmlCandidates: Array<{
+    observation: ProbeObservation;
+    profile: Profile;
+    cookieJarMode: CookieJarMode;
+    cookieJar?: InMemoryCookieJar;
+    refs: Array<{ url: string; path: string; kind: "js" | "wasm" }>;
+  }> = [];
+
+  const shouldAbortClassification = (
+    classification: ProbeObservation["classification"],
+  ): boolean => {
+    if (classification === "challenge" && config.caps.abortOnChallenge) {
       return true;
     }
-    if (obs.classification === "rate_limit" && config.caps.abortOnRateLimit) {
+    if (classification === "rate_limit" && config.caps.abortOnRateLimit) {
       return true;
     }
     return false;
@@ -485,9 +792,12 @@ export async function runProbe(
     sessionStage: SessionStage;
     cookieJar?: InMemoryCookieJar;
     delayBeforeMs?: number;
-  }): Promise<boolean> => {
+    headerOverrides?: Record<string, string>;
+    stripHeaders?: string[];
+    refererVariant?: RefererVariant;
+  }): Promise<{ cont: boolean; observation?: ProbeObservation }> => {
     if (aborted || requestCount >= config.caps.maxRequests) {
-      return false;
+      return { cont: false };
     }
     requestCount += 1;
     const { url, hostKey } = resolveRouteTarget(
@@ -495,7 +805,7 @@ export async function runProbe(
       params.routeDef,
       config,
     );
-    const obs = await executeSingleRequest({
+    const { observation: obs, htmlText } = await executeSingleRequest({
       phase: params.phase,
       requestIndex: requestCount,
       profile: params.profile,
@@ -508,14 +818,40 @@ export async function runProbe(
       sessionStage: params.sessionStage,
       cookieJar: params.cookieJar,
       inspectMedia: config.inspectMedia ?? true,
+      fingerprintManifests: config.fingerprintManifests ?? true,
+      trackBundles: config.trackBundles ?? false,
+      headerOverrides: params.headerOverrides,
+      stripHeaders: params.stripHeaders,
+      refererVariant: params.refererVariant,
     });
     observations.push(obs);
 
-    if (shouldAbort(obs)) {
-      aborted = true;
-      return false;
+    if (
+      config.trackBundles &&
+      params.phase === "matrix" &&
+      htmlText !== undefined
+    ) {
+      const refs = extractBundleReferencesFromHtml(
+        htmlText,
+        url,
+        allowedOrigins,
+      );
+      if (refs.length > 0) {
+        htmlCandidates.push({
+          observation: obs,
+          profile: params.profile,
+          cookieJarMode: params.cookieJarMode,
+          cookieJar: params.cookieJar,
+          refs,
+        });
+      }
     }
-    return true;
+
+    if (shouldAbortClassification(obs.classification)) {
+      aborted = true;
+      return { cont: false, observation: obs };
+    }
+    return { cont: true, observation: obs };
   };
 
   let lastProfileJar: InMemoryCookieJar | undefined;
@@ -528,7 +864,7 @@ export async function runProbe(
 
     if (effectiveJarMode === "stateless") {
       for (const [routeName, routeDef] of routeEntries) {
-        const cont = await runSingle({
+        const { cont } = await runSingle({
           phase: "matrix",
           profile,
           routeName,
@@ -550,7 +886,7 @@ export async function runProbe(
       const coldTargets =
         nonLandingEntries.length > 0 ? nonLandingEntries : routeEntries;
       for (const [routeName, routeDef] of coldTargets) {
-        const cont = await runSingle({
+        const { cont } = await runSingle({
           phase: "matrix",
           profile,
           routeName,
@@ -569,7 +905,7 @@ export async function runProbe(
     lastProfileJar = jar;
 
     // Step 1: Visit landing route to warm session cookies
-    const landingCont = await runSingle({
+    const { cont: landingCont } = await runSingle({
       phase: "matrix",
       profile,
       routeName: landingRouteName,
@@ -584,7 +920,7 @@ export async function runProbe(
 
     // Step 2: Visit remaining routes with the warmed cookie jar
     for (const [routeName, routeDef] of nonLandingEntries) {
-      const cont = await runSingle({
+      const { cont } = await runSingle({
         phase: "matrix",
         profile,
         routeName,
@@ -594,6 +930,194 @@ export async function runProbe(
         cookieJar: jar,
       });
       if (!cont) break;
+    }
+  }
+
+  // Phase 1b (Opt-In): Referer / Origin sensitivity check
+  const refererPairs: Array<{
+    noRef: ProbeObservation;
+    withRef: ProbeObservation;
+  }> = [];
+
+  if (
+    config.checkRefererSensitivity &&
+    !aborted &&
+    requestCount < config.caps.maxRequests &&
+    routeEntries.length > 0
+  ) {
+    const testProfile = config.profiles[config.profiles.length - 1];
+    const landingUrl = resolveRouteTarget(
+      landingRouteName,
+      config.routes[landingRouteName],
+      config,
+    ).url;
+    const landingOrigin = new URL(landingUrl).origin;
+    const profileHasReferer = hasHeaderCaseInsensitive(
+      testProfile.headers,
+      "referer",
+    );
+
+    const candidateRouteNames =
+      config.refererRoutes && config.refererRoutes.length > 0
+        ? config.refererRoutes.filter((r) => config.routes[r] !== undefined)
+        : routeEntries.length > 1
+          ? routeEntries
+              .map(([name]) => name)
+              .filter((name) => name !== landingRouteName)
+          : routeEntries.map(([name]) => name);
+
+    const jarForSensitivity =
+      effectiveJarMode === "session" ? lastProfileJar : undefined;
+    const stageForSensitivity: SessionStage =
+      effectiveJarMode === "session" ? "warm" : "cold";
+
+    for (const routeName of candidateRouteNames) {
+      if (aborted || requestCount >= config.caps.maxRequests) {
+        break;
+      }
+      const routeDef = config.routes[routeName];
+      const existingMatrixObs =
+        observations.find(
+          (o) =>
+            o.phase === "matrix" &&
+            o.profile === testProfile.name &&
+            o.route === routeName &&
+            o.sessionStage === stageForSensitivity,
+        ) ??
+        observations.find(
+          (o) =>
+            o.phase === "matrix" &&
+            o.profile === testProfile.name &&
+            o.route === routeName,
+        );
+
+      let noRefObs: ProbeObservation | undefined;
+      let withRefObs: ProbeObservation | undefined;
+
+      if (existingMatrixObs && !profileHasReferer) {
+        noRefObs = existingMatrixObs;
+        const { observation } = await runSingle({
+          phase: "sensitivity",
+          profile: testProfile,
+          routeName,
+          routeDef,
+          cookieJarMode: effectiveJarMode,
+          sessionStage: stageForSensitivity,
+          cookieJar: jarForSensitivity,
+          headerOverrides: {
+            Referer: landingUrl,
+            Origin: landingOrigin,
+          },
+          refererVariant: "origin",
+        });
+        withRefObs = observation;
+      } else if (existingMatrixObs && profileHasReferer) {
+        withRefObs = existingMatrixObs;
+        const { observation } = await runSingle({
+          phase: "sensitivity",
+          profile: testProfile,
+          routeName,
+          routeDef,
+          cookieJarMode: effectiveJarMode,
+          sessionStage: stageForSensitivity,
+          cookieJar: jarForSensitivity,
+          stripHeaders: ["Referer", "Origin"],
+          refererVariant: "stripped",
+        });
+        noRefObs = observation;
+      } else {
+        const strippedRes = await runSingle({
+          phase: "sensitivity",
+          profile: testProfile,
+          routeName,
+          routeDef,
+          cookieJarMode: effectiveJarMode,
+          sessionStage: stageForSensitivity,
+          cookieJar: jarForSensitivity,
+          stripHeaders: ["Referer", "Origin"],
+          refererVariant: "stripped",
+        });
+        noRefObs = strippedRes.observation;
+        if (strippedRes.cont) {
+          const originRes = await runSingle({
+            phase: "sensitivity",
+            profile: testProfile,
+            routeName,
+            routeDef,
+            cookieJarMode: effectiveJarMode,
+            sessionStage: stageForSensitivity,
+            cookieJar: jarForSensitivity,
+            headerOverrides: {
+              Referer: landingUrl,
+              Origin: landingOrigin,
+            },
+            refererVariant: "origin",
+          });
+          withRefObs = originRes.observation;
+        }
+      }
+
+      if (noRefObs && withRefObs) {
+        refererPairs.push({ noRef: noRefObs, withRef: withRefObs });
+      }
+    }
+  }
+
+  // Phase 1c (Opt-In): JS / WASM Bundle Hash Tracking
+  if (
+    config.trackBundles &&
+    !aborted &&
+    requestCount < config.caps.maxRequests &&
+    htmlCandidates.length > 0
+  ) {
+    const maxBundles = config.maxBundlesPerRun ?? 5;
+    let fetchedBundles = 0;
+    const bundleCache = new Map<string, BundleHashEntry>();
+
+    for (const candidate of htmlCandidates) {
+      if (
+        aborted ||
+        requestCount >= config.caps.maxRequests ||
+        fetchedBundles >= maxBundles
+      ) {
+        break;
+      }
+      const entries: BundleHashEntry[] = [];
+      for (const ref of candidate.refs) {
+        const cached = bundleCache.get(ref.path);
+        if (cached) {
+          entries.push(cached);
+          continue;
+        }
+        if (
+          aborted ||
+          requestCount >= config.caps.maxRequests ||
+          fetchedBundles >= maxBundles
+        ) {
+          break;
+        }
+        requestCount += 1;
+        fetchedBundles += 1;
+        const { entry, classification } = await fetchBundleHash({
+          url: ref.url,
+          path: ref.path,
+          kind: ref.kind,
+          profile: candidate.profile,
+          timeoutMs: config.caps.timeoutMs,
+          cookieJarMode: candidate.cookieJarMode,
+          cookieJar: candidate.cookieJar,
+        });
+        bundleCache.set(ref.path, entry);
+        entries.push(entry);
+
+        if (shouldAbortClassification(classification)) {
+          aborted = true;
+          break;
+        }
+      }
+      if (entries.length > 0) {
+        candidate.observation.bundles = entries;
+      }
     }
   }
 
@@ -619,7 +1143,7 @@ export async function runProbe(
           await sleep(step.delayMs);
         }
 
-        const cont = await runSingle({
+        const { cont } = await runSingle({
           phase: "pacing",
           profile: lastProfile,
           routeName: firstRouteName,
@@ -636,6 +1160,40 @@ export async function runProbe(
 
   if (config.inspectMedia ?? true) {
     analyzeRunMediaIntegrity(observations);
+  }
+
+  // Annotate refererSensitive flags after media analysis so soft-block/decoy differences are caught
+  for (const { noRef, withRef } of refererPairs) {
+    const sensitive =
+      (isBlockedOrBadResponse(noRef) && isCleanOpenResponse(withRef)) ||
+      (isCleanOpenResponse(noRef) && isBlockedOrBadResponse(withRef));
+    if (sensitive) {
+      noRef.refererSensitive = true;
+      withRef.refererSensitive = true;
+    }
+  }
+
+  // Annotate coldJarBlocked flags when cold-vs-warm comparison detects cold-only blocking
+  const matrixByProfileRoute = new Map<string, ProbeObservation[]>();
+  for (const obs of observations) {
+    if (obs.phase !== "matrix") continue;
+    const key = `${obs.profile}|${obs.route}`;
+    const list = matrixByProfileRoute.get(key) ?? [];
+    list.push(obs);
+    matrixByProfileRoute.set(key, list);
+  }
+  for (const group of matrixByProfileRoute.values()) {
+    const coldObsList = group.filter((o) => o.sessionStage === "cold");
+    const warmOpen = group.some(
+      (o) => o.sessionStage === "warm" && isCleanOpenResponse(o),
+    );
+    if (warmOpen) {
+      for (const coldObs of coldObsList) {
+        if (isBlockedOrBadResponse(coldObs)) {
+          coldObs.coldJarBlocked = true;
+        }
+      }
+    }
   }
 
   return observations;

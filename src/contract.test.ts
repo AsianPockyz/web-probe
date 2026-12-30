@@ -41,7 +41,7 @@ describe("runner_hints.json contract validation", () => {
     assert.equal(RunnerHintsSchema.safeParse(legacyPayload).success, true);
   });
 
-  it("accepts a valid 1.1.0 runner_hints payload with additive optional fields", () => {
+  it("accepts a valid 1.1.0 legacy runner_hints payload with additive optional fields and compatibility warning", () => {
     const v11Payload = {
       schemaVersion: "1.1.0",
       targetId: "modern-target",
@@ -60,9 +60,11 @@ describe("runner_hints.json contract validation", () => {
     const result = validateRunnerHints(v11Payload);
     assert.equal(result.valid, true);
     if (result.valid) {
-      assert.equal(result.schemaVersion, RUNNER_HINTS_SCHEMA_VERSION);
-      assert.equal(result.isLegacyVersion, false);
-      assert.equal(result.warnings.length, 0);
+      assert.equal(result.schemaVersion, "1.1.0");
+      assert.equal(result.isLegacyVersion, true);
+      assert.ok(
+        result.warnings.some((w) => w.includes('legacy schemaVersion "1.1.0"')),
+      );
       assert.equal(result.hints.requiresSessionWarmup, true);
       assert.deepEqual(result.hints.observedCookieNames, [
         "cf_clearance",
@@ -70,6 +72,45 @@ describe("runner_hints.json contract validation", () => {
       ]);
       assert.deepEqual(result.hints.observedCookieDomains, [".example.invalid"]);
       assert.deepEqual(result.hints.redirectedRoutes, ["home"]);
+    }
+  });
+
+  it("accepts a valid 1.2.0 runner_hints payload with additive drift/sensitivity/bundle fields", () => {
+    const v12Payload = {
+      schemaVersion: "1.2.0",
+      targetId: "v12-target",
+      generatedAt: "2026-03-01T12:00:00.000Z",
+      needsWebviewOrSession: false,
+      requiresBrowserHeaders: true,
+      rateLimited: false,
+      suggestedMinDelayMs: 1000,
+      manifestDriftDetected: true,
+      refererOrAuthSensitive: true,
+      bundleChurnDetected: false,
+      apiFingerprintSummary: {
+        catalog: {
+          envelopeShape: "object",
+          structuralHash: "a1b2c3d4e5f6",
+          topLevelKeys: ["items", "page"],
+        },
+      },
+      notes: ["Referer/Origin sensitivity detected on route(s): catalog."],
+    };
+
+    const result = validateRunnerHints(v12Payload);
+    assert.equal(result.valid, true);
+    if (result.valid) {
+      assert.equal(result.schemaVersion, RUNNER_HINTS_SCHEMA_VERSION);
+      assert.equal(result.isLegacyVersion, false);
+      assert.equal(result.warnings.length, 0);
+      assert.equal(result.hints.manifestDriftDetected, true);
+      assert.equal(result.hints.refererOrAuthSensitive, true);
+      assert.equal(result.hints.bundleChurnDetected, false);
+      assert.deepEqual(result.hints.apiFingerprintSummary?.catalog, {
+        envelopeShape: "object",
+        structuralHash: "a1b2c3d4e5f6",
+        topLevelKeys: ["items", "page"],
+      });
     }
   });
 
@@ -115,9 +156,10 @@ describe("runner_hints.json contract validation", () => {
     const result = validateRunnerHints(hints);
     assert.equal(result.valid, true);
     if (result.valid) {
-      assert.equal(result.schemaVersion, "1.1.0");
+      assert.equal(result.schemaVersion, "1.2.0");
       assert.equal(result.hints.requiresBrowserHeaders, true);
       assert.equal(result.hints.requiresSessionWarmup, true);
+      assert.equal(result.hints.refererOrAuthSensitive, true);
       assert.deepEqual(result.hints.observedCookieNames, ["sid"]);
       assert.deepEqual(result.hints.observedCookieDomains, [".example.invalid"]);
     }
@@ -143,7 +185,7 @@ describe("runner_hints.json contract validation", () => {
         result.errors.some(
           (e) =>
             e.includes('Unsupported version "2.0.0"') &&
-            e.includes("1.0.0, 1.1.0") &&
+            e.includes("1.0.0, 1.1.0, 1.2.0") &&
             e.includes("breaking"),
         ),
       );

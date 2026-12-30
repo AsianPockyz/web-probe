@@ -1,10 +1,11 @@
 import { z } from "zod";
 
-export const RUNNER_HINTS_SCHEMA_VERSION = "1.1.0" as const;
+export const RUNNER_HINTS_SCHEMA_VERSION = "1.2.0" as const;
 
 export const SUPPORTED_RUNNER_HINTS_SCHEMA_VERSIONS = [
   "1.0.0",
   "1.1.0",
+  "1.2.0",
 ] as const;
 
 export type SupportedRunnerHintsSchemaVersion =
@@ -47,6 +48,11 @@ export const TargetConfigSchema = z.object({
   landingRoute: z.string().min(1).optional(),
   compareColdVsWarm: z.boolean().default(false),
   inspectMedia: z.boolean().default(true),
+  fingerprintManifests: z.boolean().default(true),
+  checkRefererSensitivity: z.boolean().default(false),
+  refererRoutes: z.array(z.string().min(1)).optional(),
+  trackBundles: z.boolean().default(false),
+  maxBundlesPerRun: z.number().int().min(1).max(20).default(5),
   caps: z.object({
     maxRequests: z.number().int().min(1),
     timeoutMs: z.number().int().min(100),
@@ -76,9 +82,44 @@ export type BlockClassification =
   | "server_error"
   | "unreachable";
 
-export type ProbePhase = "matrix" | "pacing";
+export type ProbePhase = "matrix" | "pacing" | "sensitivity";
 
 export type SessionStage = "cold" | "landing" | "warm";
+
+export type RefererVariant = "stripped" | "origin";
+
+export type ManifestEnvelopeShape = "object" | "array" | "primitive" | "null";
+
+export interface ManifestArrayShape {
+  path: string;
+  length: number;
+  itemTypes: string[];
+  itemKeys: string[];
+}
+
+/**
+ * Structural shape metadata for JSON catalog/chapter/page manifests.
+ * Raw response payloads and sensitive tokens are NEVER stored here.
+ */
+export interface ManifestFingerprint {
+  envelopeShape: ManifestEnvelopeShape;
+  topLevelKeys: string[];
+  nestedKeyPaths: string[];
+  arrays: ManifestArrayShape[];
+  structuralHash: string;
+}
+
+/**
+ * Compact hash metadata for referenced JS/WASM entrypoint bundles.
+ * Only URL pathname, byte length, and sha256 are recorded; bundle contents are never archived.
+ */
+export interface BundleHashEntry {
+  path: string;
+  kind: "js" | "wasm";
+  sha256: string;
+  byteLength: number;
+  status: number | null;
+}
 
 /**
  * Structured Set-Cookie metadata ONLY.
@@ -147,8 +188,23 @@ export interface ProbeObservation {
   cookies: CookieMetadata[];
   headers: Record<string, string>;
   media?: MediaIntegrity;
+  manifestFingerprint?: ManifestFingerprint;
+  refererVariant?: RefererVariant;
+  refererSensitive?: boolean;
+  coldJarBlocked?: boolean;
+  bundles?: BundleHashEntry[];
   error?: string;
 }
+
+export const ApiFingerprintSummaryEntrySchema = z.object({
+  envelopeShape: z.enum(["object", "array", "primitive", "null"]),
+  structuralHash: z.string().min(1),
+  topLevelKeys: z.array(z.string()),
+});
+
+export type ApiFingerprintSummaryEntry = z.infer<
+  typeof ApiFingerprintSummaryEntrySchema
+>;
 
 export const RunnerHintsSchema = z.object({
   schemaVersion: z.enum(SUPPORTED_RUNNER_HINTS_SCHEMA_VERSIONS),
@@ -165,6 +221,12 @@ export const RunnerHintsSchema = z.object({
   softBlockRoutes: z.array(z.string().min(1)).optional(),
   scrambleOrTileRiskRoutes: z.array(z.string().min(1)).optional(),
   mediaIntegrityIssues: z.array(z.string().min(1)).optional(),
+  manifestDriftDetected: z.boolean().optional(),
+  refererOrAuthSensitive: z.boolean().optional(),
+  bundleChurnDetected: z.boolean().optional(),
+  apiFingerprintSummary: z
+    .record(z.string().min(1), ApiFingerprintSummaryEntrySchema)
+    .optional(),
   notes: z.array(z.string()),
 });
 

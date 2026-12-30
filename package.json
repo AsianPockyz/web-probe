@@ -9,7 +9,7 @@
     "probe": "tsx src/index.ts",
     "typecheck": "tsc --noEmit",
     "validate:targets": "tsx src/index.ts validate-targets targets/_template.json targets/comix.example.json",
-    "test": "node --import tsx --test src/probe.test.ts src/diff.test.ts src/contract.test.ts src/media.test.ts"
+    "test": "node --import tsx --test src/probe.test.ts src/diff.test.ts src/contract.test.ts src/media.test.ts src/manifest.test.ts"
   },
   "dependencies": {
     "zod": "^3.23.8"

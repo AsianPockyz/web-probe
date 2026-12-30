@@ -27,6 +27,13 @@ const V1_1_ONLY_FIELDS = [
   "mediaIntegrityIssues",
 ] as const;
 
+const V1_2_ONLY_FIELDS = [
+  "manifestDriftDetected",
+  "refererOrAuthSensitive",
+  "bundleChurnDetected",
+  "apiFingerprintSummary",
+] as const;
+
 export type RunnerHintsValidationResult =
   | {
       valid: true;
@@ -58,7 +65,7 @@ function isSupportedVersion(
 
 /**
  * Validates a parsed `runner_hints.json` payload against the versioned runner contract
- * (supports schema versions 1.0.0 and 1.1.0) and surfaces compatibility issues clearly.
+ * (supports schema versions 1.0.0, 1.1.0, and 1.2.0) and surfaces compatibility issues clearly.
  */
 export function validateRunnerHints(input: unknown): RunnerHintsValidationResult {
   if (typeof input !== "object" || input === null || Array.isArray(input)) {
@@ -113,12 +120,23 @@ export function validateRunnerHints(input: unknown): RunnerHintsValidationResult
       `Artifact uses legacy schemaVersion "${parsed.data.schemaVersion}" (current is "${RUNNER_HINTS_SCHEMA_VERSION}").`,
     );
 
-    const presentV11Fields = V1_1_ONLY_FIELDS.filter(
+    if (parsed.data.schemaVersion === "1.0.0") {
+      const presentV11Fields = V1_1_ONLY_FIELDS.filter(
+        (field) => record[field] !== undefined,
+      );
+      if (presentV11Fields.length > 0) {
+        warnings.push(
+          `Artifact declares schemaVersion "${parsed.data.schemaVersion}" but contains 1.1.0 additive field(s): ${presentV11Fields.join(", ")}.`,
+        );
+      }
+    }
+
+    const presentV12Fields = V1_2_ONLY_FIELDS.filter(
       (field) => record[field] !== undefined,
     );
-    if (presentV11Fields.length > 0) {
+    if (presentV12Fields.length > 0) {
       warnings.push(
-        `Artifact declares schemaVersion "${parsed.data.schemaVersion}" but contains 1.1.0 additive field(s): ${presentV11Fields.join(", ")}.`,
+        `Artifact declares schemaVersion "${parsed.data.schemaVersion}" but contains 1.2.0 additive field(s): ${presentV12Fields.join(", ")}.`,
       );
     }
   }

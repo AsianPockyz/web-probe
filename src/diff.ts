@@ -2,8 +2,10 @@ import { readFile } from "node:fs/promises";
 import path from "node:path";
 import type {
   BlockClassification,
+  BundleHashEntry,
   CookieMetadata,
   DetectedMediaFormat,
+  ManifestEnvelopeShape,
   ProbeObservation,
   RunnerHints,
 } from "./types.js";
@@ -39,9 +41,37 @@ export interface HintFlagChange {
     | "requiresBrowserHeaders"
     | "rateLimited"
     | "suggestedMinDelayMs"
-    | "requiresSessionWarmup";
+    | "requiresSessionWarmup"
+    | "manifestDriftDetected"
+    | "refererOrAuthSensitive"
+    | "bundleChurnDetected";
   before: boolean | number;
   after: boolean | number;
+}
+
+export interface ManifestFingerprintDelta {
+  key: string;
+  phase: string;
+  profile: string;
+  route: string;
+  sessionStage?: string;
+  beforeHash: string | null;
+  afterHash: string | null;
+  beforeEnvelope: ManifestEnvelopeShape | null;
+  afterEnvelope: ManifestEnvelopeShape | null;
+  addedKeys: string[];
+  removedKeys: string[];
+  addedPaths: string[];
+  removedPaths: string[];
+}
+
+export interface BundleHashDelta {
+  path: string;
+  kind: "js" | "wasm";
+  beforeSha256: string | null;
+  afterSha256: string | null;
+  beforeBytes: number | null;
+  afterBytes: number | null;
 }
 
 export interface ClassificationTransition {
@@ -90,6 +120,12 @@ export interface ObservationDiff {
   isDecoyPayload?: ValueDelta<boolean>;
   softBlock?: ValueDelta<boolean>;
   scrambleOrTileRisk?: ValueDelta<boolean>;
+  manifestHash?: ValueDelta<string | null>;
+  manifestAddedKeys?: string[];
+  manifestRemovedKeys?: string[];
+  refererSensitive?: ValueDelta<boolean>;
+  coldJarBlocked?: ValueDelta<boolean>;
+  bundleChanges?: BundleHashDelta[];
   cookiesAdded: string[];
   cookiesRemoved: string[];
 }
@@ -103,6 +139,10 @@ export interface RunDiffReport {
   hintChanges: HintFlagChange[];
   classificationTransitions: ClassificationTransition[];
   mediaIntegrityTransitions: MediaIntegrityTransition[];
+  manifestDriftDetected: boolean;
+  manifestChanges: ManifestFingerprintDelta[];
+  bundleChurnDetected: boolean;
+  bundleChanges: BundleHashDelta[];
   cookieSummary: {
     added: string[];
     removed: string[];
@@ -168,6 +208,50 @@ function getObsMediaDimensions(obs: ProbeObservation): string | null {
   return `${m.width}x${m.height}`;
 }
 
+function getBundleMap(
+  observations: ProbeObservation[],
+): Map<string, BundleHashEntry> {
+  const map = new Map<string, BundleHashEntry>();
+  for (const obs of observations) {
+    for (const bundle of obs.bundles ?? []) {
+      map.set(bundle.path, bundle);
+    }
+  }
+  return map;
+}
+
+function diffBundleLists(
+  bundlesA: BundleHashEntry[] | undefined,
+  bundlesB: BundleHashEntry[] | undefined,
+): BundleHashDelta[] {
+  const mapA = new Map<string, BundleHashEntry>();
+  const mapB = new Map<string, BundleHashEntry>();
+  for (const b of bundlesA ?? []) mapA.set(b.path, b);
+  for (const b of bundlesB ?? []) mapB.set(b.path, b);
+
+  const allPaths = [...new Set([...mapA.keys(), ...mapB.keys()])].sort();
+  const deltas: BundleHashDelta[] = [];
+  for (const bundlePath of allPaths) {
+    const a = mapA.get(bundlePath);
+    const b = mapB.get(bundlePath);
+    const shaA = a?.sha256 ?? null;
+    const shaB = b?.sha256 ?? null;
+    const bytesA = a?.byteLength ?? null;
+    const bytesB = b?.byteLength ?? null;
+    if (shaA !== shaB || bytesA !== bytesB) {
+      deltas.push({
+        path: bundlePath,
+        kind: (b ?? a)!.kind,
+        beforeSha256: shaA,
+        afterSha256: shaB,
+        beforeBytes: bytesA,
+        afterBytes: bytesB,
+      });
+    }
+  }
+  return deltas;
+}
+
 function indexObservations(
   observations: ProbeObservation[],
 ): Map<string, ProbeObservation> {
@@ -176,7 +260,8 @@ function indexObservations(
 
   for (const obs of observations) {
     const stage = obs.sessionStage ?? "cold";
-    const baseKey = `${obs.phase}|${obs.profile}|${obs.route}|${stage}`;
+    const variantSuffix = obs.refererVariant ? `|${obs.refererVariant}` : "";
+    const baseKey = `${obs.phase}|${obs.profile}|${obs.route}|${stage}${variantSuffix}`;
     const count = occurrenceCounts.get(baseKey) ?? 0;
     occurrenceCounts.set(baseKey, count + 1);
     const fullKey = count === 0 ? baseKey : `${baseKey}#${count}`;
@@ -226,22 +311,33 @@ export function computeRunDiff(
   compareHintField("rateLimited");
   compareHintField("suggestedMinDelayMs");
 
-  if (
-    runA.hints.requiresSessionWarmup !== undefined ||
-    runB.hints.requiresSessionWarmup !== undefined
-  ) {
-    const before = Boolean(runA.hints.requiresSessionWarmup);
-    const after = Boolean(runB.hints.requiresSessionWarmup);
-    if (before !== after) {
-      hintChanges.push({ field: "requiresSessionWarmup", before, after });
+  const compareOptionalBoolHint = (
+    field:
+      | "requiresSessionWarmup"
+      | "manifestDriftDetected"
+      | "refererOrAuthSensitive"
+      | "bundleChurnDetected",
+  ) => {
+    if (runA.hints[field] !== undefined || runB.hints[field] !== undefined) {
+      const before = Boolean(runA.hints[field]);
+      const after = Boolean(runB.hints[field]);
+      if (before !== after) {
+        hintChanges.push({ field, before, after });
+      }
     }
-  }
+  };
+
+  compareOptionalBoolHint("requiresSessionWarmup");
+  compareOptionalBoolHint("manifestDriftDetected");
+  compareOptionalBoolHint("refererOrAuthSensitive");
+  compareOptionalBoolHint("bundleChurnDetected");
 
   const mapA = indexObservations(runA.observations);
   const mapB = indexObservations(runB.observations);
 
   const classificationTransitions: ClassificationTransition[] = [];
   const mediaIntegrityTransitions: MediaIntegrityTransition[] = [];
+  const manifestChanges: ManifestFingerprintDelta[] = [];
   const observationDiffs: ObservationDiff[] = [];
   const addedObservations: string[] = [];
   const removedObservations: string[] = [];
@@ -428,6 +524,73 @@ export function computeRunDiff(
       changed = true;
     }
 
+    // Manifest structural fingerprint diff
+    const fpA = obsA.manifestFingerprint;
+    const fpB = obsB.manifestFingerprint;
+    if (fpA !== undefined || fpB !== undefined) {
+      const hashFpA = fpA?.structuralHash ?? null;
+      const hashFpB = fpB?.structuralHash ?? null;
+      if (hashFpA !== hashFpB) {
+        const keysA = new Set(fpA?.topLevelKeys ?? []);
+        const keysB = new Set(fpB?.topLevelKeys ?? []);
+        const addedKeys = [...keysB].filter((k) => !keysA.has(k)).sort();
+        const removedKeys = [...keysA].filter((k) => !keysB.has(k)).sort();
+
+        const pathsA = new Set(fpA?.nestedKeyPaths ?? []);
+        const pathsB = new Set(fpB?.nestedKeyPaths ?? []);
+        const addedPaths = [...pathsB].filter((p) => !pathsA.has(p)).sort();
+        const removedPaths = [...pathsA].filter((p) => !pathsB.has(p)).sort();
+
+        diff.manifestHash = { before: hashFpA, after: hashFpB };
+        if (addedKeys.length > 0) diff.manifestAddedKeys = addedKeys;
+        if (removedKeys.length > 0) diff.manifestRemovedKeys = removedKeys;
+
+        manifestChanges.push({
+          key,
+          phase: obsA.phase,
+          profile: obsA.profile,
+          route: obsA.route,
+          sessionStage: diff.sessionStage,
+          beforeHash: hashFpA,
+          afterHash: hashFpB,
+          beforeEnvelope: fpA?.envelopeShape ?? null,
+          afterEnvelope: fpB?.envelopeShape ?? null,
+          addedKeys,
+          removedKeys,
+          addedPaths,
+          removedPaths,
+        });
+        changed = true;
+      }
+    }
+
+    // Referer & cold-jar sensitivity flag diffs
+    if (obsA.refererSensitive !== undefined || obsB.refererSensitive !== undefined) {
+      const refA = Boolean(obsA.refererSensitive);
+      const refB = Boolean(obsB.refererSensitive);
+      if (refA !== refB) {
+        diff.refererSensitive = { before: refA, after: refB };
+        changed = true;
+      }
+    }
+    if (obsA.coldJarBlocked !== undefined || obsB.coldJarBlocked !== undefined) {
+      const coldA = Boolean(obsA.coldJarBlocked);
+      const coldB = Boolean(obsB.coldJarBlocked);
+      if (coldA !== coldB) {
+        diff.coldJarBlocked = { before: coldA, after: coldB };
+        changed = true;
+      }
+    }
+
+    // Per-observation JS/WASM bundle hash diffs
+    if (obsA.bundles !== undefined || obsB.bundles !== undefined) {
+      const obsBundleDeltas = diffBundleLists(obsA.bundles, obsB.bundles);
+      if (obsBundleDeltas.length > 0) {
+        diff.bundleChanges = obsBundleDeltas;
+        changed = true;
+      }
+    }
+
     const cookiesA = getObsCookieIdSet(obsA);
     const cookiesB = getObsCookieIdSet(obsB);
     for (const c of cookiesB) {
@@ -462,13 +625,24 @@ export function computeRunDiff(
     .filter((c) => !allCookiesB.has(c))
     .sort();
 
+  const runBundleMapA = getBundleMap(runA.observations);
+  const runBundleMapB = getBundleMap(runB.observations);
+  const bundleChanges = diffBundleLists(
+    [...runBundleMapA.values()],
+    [...runBundleMapB.values()],
+  );
+  const manifestDriftDetected = manifestChanges.length > 0;
+  const bundleChurnDetected = bundleChanges.length > 0;
+
   const hasChanges =
     hintChanges.length > 0 ||
     observationDiffs.length > 0 ||
     addedObservations.length > 0 ||
     removedObservations.length > 0 ||
     cookiesAdded.length > 0 ||
-    cookiesRemoved.length > 0;
+    cookiesRemoved.length > 0 ||
+    manifestDriftDetected ||
+    bundleChurnDetected;
 
   return {
     runDirA: runA.runDir,
@@ -479,6 +653,10 @@ export function computeRunDiff(
     hintChanges,
     classificationTransitions,
     mediaIntegrityTransitions,
+    manifestDriftDetected,
+    manifestChanges,
+    bundleChurnDetected,
+    bundleChanges,
     cookieSummary: {
       added: cookiesAdded,
       removed: cookiesRemoved,
@@ -543,6 +721,48 @@ export function formatDiffReport(report: RunDiffReport): string {
           ? "scrambleOrTileRisk (heuristic)"
           : t.field;
       lines.push(`  - [${t.key}] ${label}: ${String(t.before)} -> ${String(t.after)}`);
+    }
+  }
+
+  if (report.manifestChanges.length > 0) {
+    lines.push("");
+    lines.push("Manifest Fingerprint Changes:");
+    for (const m of report.manifestChanges) {
+      const shortA = m.beforeHash ? m.beforeHash.slice(0, 12) : "(none)";
+      const shortB = m.afterHash ? m.afterHash.slice(0, 12) : "(none)";
+      const parts: string[] = [`${shortA} -> ${shortB}`];
+      if (m.beforeEnvelope !== m.afterEnvelope) {
+        parts.push(
+          `envelope ${m.beforeEnvelope ?? "(none)"} -> ${m.afterEnvelope ?? "(none)"}`,
+        );
+      }
+      if (m.addedKeys.length > 0) {
+        parts.push(`+keys=[${m.addedKeys.join(", ")}]`);
+      }
+      if (m.removedKeys.length > 0) {
+        parts.push(`-keys=[${m.removedKeys.join(", ")}]`);
+      }
+      if (m.addedPaths.length > 0) {
+        parts.push(`+paths=[${m.addedPaths.join(", ")}]`);
+      }
+      if (m.removedPaths.length > 0) {
+        parts.push(`-paths=[${m.removedPaths.join(", ")}]`);
+      }
+      lines.push(`  - [${m.key}] ${parts.join("; ")}`);
+    }
+  }
+
+  if (report.bundleChanges.length > 0) {
+    lines.push("");
+    lines.push("JS/WASM Bundle Hash Changes:");
+    for (const b of report.bundleChanges) {
+      const shortA = b.beforeSha256 ? b.beforeSha256.slice(0, 12) : "(none)";
+      const shortB = b.afterSha256 ? b.afterSha256.slice(0, 12) : "(none)";
+      const bytesInfo =
+        b.beforeBytes !== b.afterBytes
+          ? ` (bytes: ${String(b.beforeBytes ?? "none")} -> ${String(b.afterBytes ?? "none")})`
+          : "";
+      lines.push(`  - [${b.kind}] ${b.path}: ${shortA} -> ${shortB}${bytesInfo}`);
     }
   }
 
@@ -647,6 +867,38 @@ export function formatDiffReport(report: RunDiffReport): string {
         lines.push(
           `      bytes: ${d.bytes.before} -> ${d.bytes.after} (${sign}${d.bytes.delta})`,
         );
+      }
+      if (d.manifestHash) {
+        const shortA = d.manifestHash.before
+          ? d.manifestHash.before.slice(0, 12)
+          : "(none)";
+        const shortB = d.manifestHash.after
+          ? d.manifestHash.after.slice(0, 12)
+          : "(none)";
+        lines.push(`      manifestFingerprint.structuralHash: ${shortA} -> ${shortB}`);
+      }
+      if (d.manifestAddedKeys && d.manifestAddedKeys.length > 0) {
+        lines.push(`      manifestFingerprint +keys: ${d.manifestAddedKeys.join(", ")}`);
+      }
+      if (d.manifestRemovedKeys && d.manifestRemovedKeys.length > 0) {
+        lines.push(`      manifestFingerprint -keys: ${d.manifestRemovedKeys.join(", ")}`);
+      }
+      if (d.refererSensitive) {
+        lines.push(
+          `      refererSensitive: ${String(d.refererSensitive.before)} -> ${String(d.refererSensitive.after)}`,
+        );
+      }
+      if (d.coldJarBlocked) {
+        lines.push(
+          `      coldJarBlocked: ${String(d.coldJarBlocked.before)} -> ${String(d.coldJarBlocked.after)}`,
+        );
+      }
+      if (d.bundleChanges && d.bundleChanges.length > 0) {
+        for (const b of d.bundleChanges) {
+          const shortA = b.beforeSha256 ? b.beforeSha256.slice(0, 12) : "(none)";
+          const shortB = b.afterSha256 ? b.afterSha256.slice(0, 12) : "(none)";
+          lines.push(`      bundle[${b.kind}] ${b.path}: ${shortA} -> ${shortB}`);
+        }
       }
       if (d.cookiesAdded.length > 0) {
         lines.push(`      cookies +: ${d.cookiesAdded.join(", ")}`);

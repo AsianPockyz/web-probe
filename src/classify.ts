@@ -1,5 +1,6 @@
 import {
   RUNNER_HINTS_SCHEMA_VERSION,
+  type ApiFingerprintSummaryEntry,
   type BlockClassification,
   type ProbeObservation,
   type RunnerHints,
@@ -237,6 +238,59 @@ export function deriveRunnerHints(
   const scrambleOrTileRiskRoutes = [...scrambleRiskRouteSet].sort();
   const mediaIntegrityIssues = [...mediaIssueSet].sort();
 
+  // Collect manifest fingerprints & detect intra-run structural drift.
+  const manifestHashesByRoute = new Map<string, Set<string>>();
+  const apiFingerprintSummary: Record<string, ApiFingerprintSummaryEntry> = {};
+  for (const obs of observations) {
+    const fp = obs.manifestFingerprint;
+    if (!fp || obs.classification !== "open") continue;
+    const set = manifestHashesByRoute.get(obs.route) ?? new Set<string>();
+    set.add(fp.structuralHash);
+    manifestHashesByRoute.set(obs.route, set);
+    apiFingerprintSummary[obs.route] = {
+      envelopeShape: fp.envelopeShape,
+      structuralHash: fp.structuralHash,
+      topLevelKeys: fp.topLevelKeys,
+    };
+  }
+  const manifestDriftRoutes = [...manifestHashesByRoute.entries()]
+    .filter(([, hashes]) => hashes.size > 1)
+    .map(([route]) => route)
+    .sort();
+  const manifestDriftDetected = manifestDriftRoutes.length > 0;
+
+  // Collect Referer / cold-jar sensitivity signals.
+  const refererSensitiveRoutes = [
+    ...new Set(
+      observations.filter((o) => o.refererSensitive).map((o) => o.route),
+    ),
+  ].sort();
+  const coldJarBlockedRoutes = [
+    ...new Set(
+      observations.filter((o) => o.coldJarBlocked).map((o) => o.route),
+    ),
+  ].sort();
+  const refererOrAuthSensitive =
+    refererSensitiveRoutes.length > 0 ||
+    coldJarBlockedRoutes.length > 0 ||
+    requiresSessionWarmup;
+
+  // Collect JS/WASM bundle hash tracking & intra-run bundle churn.
+  const bundleHashesByPath = new Map<string, Set<string>>();
+  for (const obs of observations) {
+    for (const bundle of obs.bundles ?? []) {
+      if (!bundle.sha256) continue;
+      const set = bundleHashesByPath.get(bundle.path) ?? new Set<string>();
+      set.add(bundle.sha256);
+      bundleHashesByPath.set(bundle.path, set);
+    }
+  }
+  const churnedBundlePaths = [...bundleHashesByPath.entries()]
+    .filter(([, hashes]) => hashes.size > 1)
+    .map(([bundlePath]) => bundlePath)
+    .sort();
+  const bundleChurnDetected = churnedBundlePaths.length > 0;
+
   // Determine suggested minimum delay between requests.
   let maxRetryAfterMs = 0;
   const retryAfterValues: string[] = [];
@@ -345,6 +399,38 @@ export function deriveRunnerHints(
   if (softBlockRoutes.length > 0) {
     notes.push(
       `Soft-block or decoy payload detected on route(s): ${softBlockRoutes.join(", ")}.`,
+    );
+  }
+
+  if (manifestDriftDetected) {
+    notes.push(
+      `Manifest structural hash varied within run on route(s): ${manifestDriftRoutes.join(", ")}.`,
+    );
+  }
+
+  if (refererSensitiveRoutes.length > 0) {
+    notes.push(
+      `Referer/Origin sensitivity detected on route(s): ${refererSensitiveRoutes.join(", ")}.`,
+    );
+  }
+
+  if (coldJarBlockedRoutes.length > 0) {
+    notes.push(
+      `Cold-jar blocking detected on route(s) unblocked after session warmup: ${coldJarBlockedRoutes.join(", ")}.`,
+    );
+  }
+
+  if (bundleChurnDetected) {
+    notes.push(
+      `JS/WASM bundle hash churn detected within run for path(s): ${churnedBundlePaths.join(", ")}.`,
+    );
+  } else if (bundleHashesByPath.size > 0) {
+    const tracked = [...bundleHashesByPath.entries()]
+      .sort(([a], [b]) => a.localeCompare(b))
+      .map(([p, hashes]) => `${p}@${[...hashes][0].slice(0, 12)}`)
+      .join(", ");
+    notes.push(
+      `Tracked ${bundleHashesByPath.size} JS/WASM bundle hash(es): ${tracked}.`,
     );
   }
 
@@ -467,6 +553,18 @@ export function deriveRunnerHints(
   }
   if (mediaIntegrityIssues.length > 0) {
     hints.mediaIntegrityIssues = mediaIntegrityIssues;
+  }
+  if (manifestDriftDetected) {
+    hints.manifestDriftDetected = true;
+  }
+  if (refererOrAuthSensitive) {
+    hints.refererOrAuthSensitive = true;
+  }
+  if (bundleChurnDetected) {
+    hints.bundleChurnDetected = true;
+  }
+  if (Object.keys(apiFingerprintSummary).length > 0) {
+    hints.apiFingerprintSummary = apiFingerprintSummary;
   }
 
   return hints;
